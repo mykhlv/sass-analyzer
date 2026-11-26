@@ -8,21 +8,28 @@ use tower_lsp_server::ls_types::Uri;
 /// document enters the server, and stored with it: a file's extension tells it, but
 /// not every document is a file of its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Syntax {
+pub enum Syntax {
     Scss,
     Sass,
 }
 
 impl Syntax {
-    pub(crate) fn from_uri(uri: &Uri) -> Self {
-        if crate::worker::is_sass_file(uri) {
+    #[allow(
+        clippy::case_sensitive_file_extension_comparisons,
+        reason = "matches the file system on Linux, and how the workspace collects files"
+    )]
+    pub fn from_uri(uri: &Uri) -> Self {
+        // Only the path names the file: a query or a fragment may follow it.
+        let s = uri.as_str();
+        let path_end = s.find(['?', '#']).unwrap_or(s.len());
+        if s[..path_end].ends_with(".sass") {
             Self::Sass
         } else {
             Self::Scss
         }
     }
 
-    pub(crate) fn from_path(path: &Path) -> Self {
+    pub fn from_path(path: &Path) -> Self {
         if path.extension().is_some_and(|ext| ext == "sass") {
             Self::Sass
         } else {
@@ -30,11 +37,11 @@ impl Syntax {
         }
     }
 
-    pub(crate) fn is_indented(self) -> bool {
+    pub fn is_indented(self) -> bool {
         self == Self::Sass
     }
 
-    pub(crate) fn parse(self, text: &str) -> (GreenNode, Vec<(String, TextRange)>) {
+    pub fn parse(self, text: &str) -> (GreenNode, Vec<(String, TextRange)>) {
         match self {
             Self::Scss => sass_parser::parse_scss(text),
             Self::Sass => sass_parser::parse_sass(text),

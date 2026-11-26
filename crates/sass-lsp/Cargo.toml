@@ -9,6 +9,12 @@ authors.workspace = true
 description = "SCSS language server powering sass-analyzer"
 publish = false
 
+[lib]
+name = "sass_lsp"
+path = "src/lib.rs"
+test = false
+doctest = false
+
 [[bin]]
 name = "sass-lsp"
 path = "src/main.rs"

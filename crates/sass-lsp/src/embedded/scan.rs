@@ -15,7 +15,7 @@ use super::dialect::HostDialect;
 use crate::syntax::Syntax;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum StyleLang {
+pub enum StyleLang {
     Scss,
     Sass,
     /// Plain CSS, which is also what a tag that names no language holds.
@@ -29,7 +29,7 @@ pub(crate) enum StyleLang {
     clippy::struct_excessive_bools,
     reason = "each is an attribute of the tag, independent of the others"
 )]
-pub(crate) struct StyleTag {
+pub struct StyleTag {
     /// Position among all the `<style>` tags of the host, whatever their language.
     pub ordinal: u32,
     /// The opening tag, `<` to `>`.
@@ -53,7 +53,7 @@ pub(crate) struct StyleTag {
 impl StyleTag {
     /// The syntax of the block's own text: `None` when that is not Sass, when the
     /// tag takes its styles from `src`, or when its content is not compiled.
-    pub(crate) fn syntax(&self) -> Option<Syntax> {
+    pub fn syntax(&self) -> Option<Syntax> {
         if self.src.is_some() || self.raw {
             return None;
         }
@@ -65,7 +65,7 @@ impl StyleTag {
     }
 }
 
-pub(crate) fn scan(text: &str, dialect: &HostDialect) -> Vec<StyleTag> {
+pub fn scan(text: &str, dialect: &HostDialect) -> Vec<StyleTag> {
     let mut scanner = Scanner {
         text,
         bytes: text.as_bytes(),

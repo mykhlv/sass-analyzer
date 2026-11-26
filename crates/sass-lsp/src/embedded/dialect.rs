@@ -4,7 +4,7 @@ use tower_lsp_server::ls_types::Uri;
 
 /// What tells one host format from another, as far as its style blocks go.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct HostDialect {
+pub struct HostDialect {
     /// File extensions, with their dot.
     pub extensions: &'static [&'static str],
     pub language_ids: &'static [&'static str],
@@ -21,7 +21,7 @@ pub(crate) struct HostDialect {
     pub host_functions: &'static [&'static str],
 }
 
-pub(crate) static VUE: HostDialect = HostDialect {
+pub static VUE: HostDialect = HostDialect {
     extensions: &[".vue"],
     language_ids: &["vue"],
     has_frontmatter: false,
@@ -30,7 +30,7 @@ pub(crate) static VUE: HostDialect = HostDialect {
     host_functions: &["v-bind"],
 };
 
-pub(crate) static SVELTE: HostDialect = HostDialect {
+pub static SVELTE: HostDialect = HostDialect {
     extensions: &[".svelte"],
     language_ids: &["svelte"],
     has_frontmatter: false,
@@ -39,7 +39,7 @@ pub(crate) static SVELTE: HostDialect = HostDialect {
     host_functions: &[],
 };
 
-pub(crate) static ASTRO: HostDialect = HostDialect {
+pub static ASTRO: HostDialect = HostDialect {
     extensions: &[".astro"],
     language_ids: &["astro"],
     has_frontmatter: true,
@@ -53,7 +53,7 @@ static DIALECTS: [&HostDialect; 3] = [&VUE, &SVELTE, &ASTRO];
 /// The dialect of a host document, by its extension or, failing that (an untitled
 /// document), by the language the editor opened it as. `None` for any other
 /// document, a stylesheet included.
-pub(crate) fn dialect_for(uri: &Uri, language_id: Option<&str>) -> Option<&'static HostDialect> {
+pub fn dialect_for(uri: &Uri, language_id: Option<&str>) -> Option<&'static HostDialect> {
     let s = uri.as_str();
     let path = &s[..s.find(['?', '#']).unwrap_or(s.len())];
     DIALECTS
@@ -67,7 +67,7 @@ pub(crate) fn dialect_for(uri: &Uri, language_id: Option<&str>) -> Option<&'stat
 }
 
 /// The dialect of a host file on disk, by its extension.
-pub(crate) fn dialect_for_path(path: &Path) -> Option<&'static HostDialect> {
+pub fn dialect_for_path(path: &Path) -> Option<&'static HostDialect> {
     let extension = path.extension()?.to_str()?;
     DIALECTS
         .iter()

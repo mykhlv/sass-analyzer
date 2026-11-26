@@ -72,6 +72,33 @@
         "extensions": [
           ".sass"
         ]
+      },
+      {
+        "id": "vue",
+        "aliases": [
+          "Vue"
+        ],
+        "extensions": [
+          ".vue"
+        ]
+      },
+      {
+        "id": "svelte",
+        "aliases": [
+          "Svelte"
+        ],
+        "extensions": [
+          ".svelte"
+        ]
+      },
+      {
+        "id": "astro",
+        "aliases": [
+          "Astro"
+        ],
+        "extensions": [
+          ".astro"
+        ]
       }
     ],
     "commands": [

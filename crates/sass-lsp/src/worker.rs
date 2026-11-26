@@ -24,14 +24,9 @@ use crate::syntax::Syntax;
 use crate::workspace;
 use crate::{DocumentState, ExternalEvent, IncrementalEdit, Task};
 
-#[allow(clippy::case_sensitive_file_extension_comparisons)]
+#[cfg(test)]
 pub(crate) fn is_sass_file(uri: &Uri) -> bool {
-    // Extract the path component before the query/fragment, then check extension.
-    // Case-sensitive intentionally — matches filesystem behavior on Linux and
-    // is consistent with collect_sass_recursive / check_workspace.
-    let s = uri.as_str();
-    let path_end = s.find(['?', '#']).unwrap_or(s.len());
-    s[..path_end].ends_with(".sass")
+    Syntax::from_uri(uri) == Syntax::Sass
 }
 
 /// Whether `uri` names a plain CSS file, which an import may load but which is no
