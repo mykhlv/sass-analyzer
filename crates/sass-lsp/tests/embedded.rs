@@ -1403,9 +1403,198 @@ async fn svelte_and_astro_blocks_are_found_by_their_own_rules() {
 
     let astro = "---\nconst tag = '<style lang=\"scss\">$x: ;</style>'\n---\n<p/>\n<style lang=\"scss\">\n.a { color: $nope; }\n</style>\n<style lang=\"scss\" is:inline>\n.b { color: v-bind(x); }\n</style>\n";
     let diagnostics = server.open(&root.uri("A.astro"), astro).await;
+    assert_eq!(codes(&diagnostics), ["undefined-variable"]);
+}
+
+#[tokio::test]
+async fn svelte_blocks_wherever_they_stand_and_their_scoping_selectors() {
+    let root = TempDir::new("svelte");
+    let mut server = Server::start(&root).await;
+    let text = "<script>\n  let tag = '<style lang=\"scss\">$x: ;</style>';\n</script>\n<div>\n  <style type=\"text/scss\">\n    .nested { margin: $gap; }\n  </style>\n</div>\n<style lang=\"scss\">\n  $gap: 1px;\n  :global(body) { margin: $gap; }\n  .a :global(.b) { margin: $gap; }\n  :global {\n    .c { margin: $gap; }\n  }\n  .d { margin: $nope; }\n</style>\n";
+    let uri = root.uri("A.svelte");
+    let diagnostics = server.open(&uri, text).await;
+
+    // The nested tag is a module of its own, as the top-level one is: it does
+    // not see the other's variable. Nothing else is reported: not the script's
+    // string, and none of the `:global` forms.
     assert_eq!(
         codes(&diagnostics),
-        ["undefined-variable", "undefined-function"]
+        ["undefined-variable", "undefined-variable"]
+    );
+    assert_eq!(
+        diagnostics[0]["range"]["start"],
+        position(at(text, ".nested { margin: |$gap; }"))
+    );
+    assert_eq!(
+        diagnostics[1]["range"]["start"],
+        position(at(text, "margin: |$nope;"))
+    );
+
+    let hover = server
+        .request(
+            "textDocument/hover",
+            at_position(&uri, text, ".c { margin: $g|ap; }"),
+        )
+        .await;
+    assert!(
+        hover["contents"]["value"]
+            .as_str()
+            .unwrap()
+            .contains("$gap: 1px"),
+        "{hover}"
+    );
+    assert_eq!(
+        server
+            .request("textDocument/hover", at_position(&uri, text, "let t|ag = "),)
+            .await,
+        Value::Null
+    );
+}
+
+#[tokio::test]
+async fn astro_blocks_are_modules_and_an_inline_one_is_left_alone() {
+    let root = TempDir::new("astro");
+    let mut server = Server::start(&root).await;
+    let text = "---\nconst tag = '<style lang=\"scss\">$x: ;</style>';\n---\n<p/>\n<style lang=\"scss\">\n$gap: 1px;\n.a { margin: $gap; }\n</style>\n<style lang=\"scss\" is:inline>\n.b { margin: $inline; : }\n</style>\n<style lang=\"scss\" is:global>\n.c { margin: $gap; }\n:global(.d) { margin: 0; }\n</style>\n";
+    let uri = root.uri("A.astro");
+    let diagnostics = server.open(&uri, text).await;
+
+    // Only the last block has anything wrong: `$gap` is the first block's own.
+    assert_eq!(codes(&diagnostics), ["undefined-variable"]);
+    assert_eq!(
+        diagnostics[0]["range"]["start"],
+        position(at(text, ".c { margin: |$gap; }"))
+    );
+
+    let hover = server
+        .request(
+            "textDocument/hover",
+            at_position(&uri, text, ".a { margin: $g|ap; }"),
+        )
+        .await;
+    assert!(
+        hover["contents"]["value"]
+            .as_str()
+            .unwrap()
+            .contains("$gap: 1px"),
+        "{hover}"
+    );
+    for cursor in ["const t|ag = ", ".b { margin: $in|line; : }"] {
+        assert_eq!(
+            server
+                .request("textDocument/hover", at_position(&uri, text, cursor))
+                .await,
+            Value::Null,
+            "hover at {cursor}"
+        );
+    }
+
+    // Taking `is:inline` off makes the block Sass again, under the key it had.
+    let edited = text.replace(" is:inline", "");
+    let diagnostics = server.change(&uri, 2, &edited).await;
+    assert_eq!(codes(&diagnostics), ["syntax", "undefined-variable"]);
+    assert_eq!(
+        diagnostics[0]["range"]["start"],
+        position(at(&edited, ".b { margin: $inline; : |}"))
+    );
+    assert_eq!(
+        diagnostics[1]["range"]["start"],
+        position(at(&edited, ".c { margin: |$gap; }"))
+    );
+}
+
+// ── `src` links ─────────────────────────────────────────────────────
+
+/// Each link as its range, the file its target ends in, and its tooltip.
+fn link_summaries(links: &Value) -> Vec<(Value, String, String)> {
+    links
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|link| {
+            let target = link["target"].as_str().unwrap();
+            (
+                link["range"].clone(),
+                target.rsplit('/').next().unwrap().to_owned(),
+                link["tooltip"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn src_of_a_style_tag_links_to_the_file_it_names() {
+    let root = TempDir::new("src_links");
+    std::fs::create_dir(root.0.join("components")).unwrap();
+    let sheet = root.write("components/a.scss", "$gap: 1px;\n");
+    let shared = root.write("shared.scss", "$wide: 2px;\n");
+    let plain = root.write("components/plain.css", ".p {}\n");
+    let mut server = Server::start(&root).await;
+
+    let text = "<template><p>é😀</p></template>\n<style lang=\"scss\" src=\"./a.scss\"></style>\n<i>é😀</i><style src='../shared.scss?inline' lang=\"scss\" />\n<style src=plain.css></style>\n<style lang=\"scss\" src=\"./missing.scss\"></style>\n<style lang=\"scss\" src=\"/a.scss\"></style>\n<style lang=\"scss\" src=\"some-package/a.scss\"></style>\n<style lang=\"scss\" src=\"\"></style>\n<style lang=\"scss\">\n@use \"a\";\n</style>\n";
+    let uri = root.uri("components/A.vue");
+    assert_eq!(server.open(&uri, text).await, json!([]));
+
+    let links = server
+        .request(
+            "textDocument/documentLink",
+            json!({ "textDocument": { "uri": uri } }),
+        )
+        .await;
+    let range = |start: &str, end: &str| json!({ "start": position(at(text, start)), "end": position(at(text, end)) });
+    assert_eq!(
+        link_summaries(&links),
+        [
+            (
+                range("src=\"|./a.scss", "src=\"./a.scss|\""),
+                "a.scss".to_owned(),
+                "./a.scss".to_owned(),
+            ),
+            (
+                range("src='|../shared", "?inline|'"),
+                "shared.scss".to_owned(),
+                "../shared.scss?inline".to_owned(),
+            ),
+            (
+                range("src=|plain.css", "src=plain.css|>"),
+                "plain.css".to_owned(),
+                "plain.css".to_owned(),
+            ),
+            (
+                range("@use |\"a\";", "@use \"a\"|;"),
+                "a.scss".to_owned(),
+                "a".to_owned(),
+            ),
+        ],
+        "{links}"
+    );
+    let targets: Vec<&str> = links
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|link| link["target"].as_str().unwrap())
+        .collect();
+    assert_eq!(targets, [&sheet, &shared, &plain, &sheet]);
+
+    // A host with nothing but a `src` has its link too, and loses it with the tag.
+    let only = "<style lang=\"scss\" src=\"./a.scss\"></style>\n";
+    assert_eq!(server.change(&uri, 2, only).await, json!([]));
+    let links = server
+        .request(
+            "textDocument/documentLink",
+            json!({ "textDocument": { "uri": uri } }),
+        )
+        .await;
+    assert_eq!(link_summaries(&links).len(), 1, "{links}");
+    assert_eq!(server.change(&uri, 3, "<template/>\n").await, json!([]));
+    assert_eq!(
+        server
+            .request(
+                "textDocument/documentLink",
+                json!({ "textDocument": { "uri": uri } }),
+            )
+            .await,
+        Value::Null
     );
 }
 

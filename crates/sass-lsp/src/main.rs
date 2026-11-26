@@ -741,6 +741,8 @@ impl LanguageServer for Backend {
                 links.extend(boundary::document_links(&self.hosts, Some(&route), found));
             }
         }
+        links.extend(boundary::src_links(&self.hosts, &params.text_document.uri));
+        links.sort_by_key(|link| link.range.start);
         Ok(sealed((!links.is_empty()).then_some(links)))
     }
 

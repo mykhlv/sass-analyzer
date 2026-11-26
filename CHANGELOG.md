@@ -35,6 +35,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   placeholders, module members and `@use` paths. CSS properties and values are left to the
   file's own language server, which would otherwise list them twice; the
   `sass-analyzer.embedded.cssCompletions` setting turns them on for a setup without one
+- LSP: the `src` of a `<style src="./a.scss">` tag in a Vue, Svelte or Astro file is a
+  document link to the file it names, resolved from the directory of the file it is in.
+  A value that names no file there, as a package or a bundler alias, is no link
+- LSP: an Astro `<style is:inline>` is left alone whatever its `lang`, as Astro does not
+  compile such a tag
+- Extension: with the Vue extension installed, a one-time offer to set `scss.validate`
+  to `false`, which stops that extension's CSS service from reporting the syntax errors
+  of a Sass block a second time
+- Extension: the README covers Vue, Svelte and Astro: what counts as a Sass block, what
+  is left to the file's own language server, and the setup for Neovim, Helix and Zed
 
 ## 0.5.0 — 2026-11-12
 

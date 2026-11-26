@@ -25,6 +25,10 @@ pub(crate) enum StyleLang {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "each is an attribute of the tag, independent of the others"
+)]
 pub(crate) struct StyleTag {
     /// Position among all the `<style>` tags of the host, whatever their language.
     pub ordinal: u32,
@@ -40,15 +44,17 @@ pub(crate) struct StyleTag {
     pub src: Option<TextRange>,
     pub scoped: bool,
     pub module: bool,
+    /// Whether an attribute tells the host's compiler to leave the tag as it is.
+    pub raw: bool,
     /// False when the content runs to the end of the host for want of `</style`.
     pub closed: bool,
 }
 
 impl StyleTag {
-    /// The syntax of the block's own text: `None` when that is not Sass, or when
-    /// the tag takes its styles from `src`.
+    /// The syntax of the block's own text: `None` when that is not Sass, when the
+    /// tag takes its styles from `src`, or when its content is not compiled.
     pub(crate) fn syntax(&self) -> Option<Syntax> {
-        if self.src.is_some() {
+        if self.src.is_some() || self.raw {
             return None;
         }
         match self.lang {
@@ -289,6 +295,10 @@ impl Scanner<'_> {
                 .map(text_range),
             scoped: attribute("scoped").is_some(),
             module: attribute("module").is_some(),
+            raw: dialect
+                .raw_attrs
+                .iter()
+                .any(|name| attribute(name).is_some()),
             closed,
         }
     }
@@ -352,6 +362,7 @@ mod tests {
             for (flag, set) in [
                 ("scoped", tag.scoped),
                 ("module", tag.module),
+                ("raw", tag.raw),
                 ("unclosed", !tag.closed),
             ] {
                 if set {
@@ -1072,6 +1083,48 @@ mod tests {
     }
 
     #[test]
+    fn svelte_style_nested_in_markup_is_a_block() {
+        // Only the top-level tag is scoped by the compiler, but the preprocessor
+        // that runs Sass reads every style tag of the component.
+        check_in(
+            &SVELTE,
+            "<div>\n  <style lang=\"scss\">a{}</style>\n</div>\n{#if on}\n  <style lang=\"scss\">b{}</style>\n{/if}\n<svelte:head>\n  <style lang=\"sass\">c</style>\n</svelte:head>\n<style lang=\"scss\">d{}</style>\n",
+            &expect![[r##"
+                #0 Scss -> Scss
+                  tag     8..27 "<style lang=\"scss\">"
+                  content 27..30 "a{}"
+                  doc     27..30 "a{}"
+                #1 Scss -> Scss
+                  tag     57..76 "<style lang=\"scss\">"
+                  content 76..79 "b{}"
+                  doc     76..79 "b{}"
+                #2 Sass -> Sass
+                  tag     110..129 "<style lang=\"sass\">"
+                  content 129..130 "c"
+                  doc     129..130 "c"
+                #3 Scss -> Scss
+                  tag     154..173 "<style lang=\"scss\">"
+                  content 173..176 "d{}"
+                  doc     173..176 "d{}"
+            "##]],
+        );
+    }
+
+    #[test]
+    fn svelte_expressions_do_not_disturb_the_scan() {
+        check_in(
+            &SVELTE,
+            "<script context=\"module\">export const a = '<style lang=\"scss\">'</script>\n<p class:on={a > b} title={`<b>`}>{@html \"<b>\"} {a < b ? '\"' : \"'\"}</p>\n<!-- <style lang=\"scss\">x{}</style> -->\n<style lang=\"scss\" global>a{}</style>\n",
+            &expect![[r##"
+                #0 Scss -> Scss
+                  tag     185..211 "<style lang=\"scss\" global>"
+                  content 211..214 "a{}"
+                  doc     211..214 "a{}"
+            "##]],
+        );
+    }
+
+    #[test]
     fn astro_frontmatter() {
         check_in(
             &ASTRO,
@@ -1119,6 +1172,93 @@ mod tests {
             &ASTRO,
             "---\nconst a = 1;\n<style lang=\"scss\">a{}</style>\n",
             &expect![""],
+        );
+    }
+
+    #[test]
+    fn astro_inline_style_is_not_compiled() {
+        check_in(
+            &ASTRO,
+            "<style is:inline lang=\"scss\">a{}</style>\n<style lang=\"scss\" IS:INLINE={true}>b{}</style>\n<style lang=\"scss\" is:global>c{}</style>\n<style lang=\"scss\" data-is:inline>d{}</style>\n",
+            &expect![[r##"
+                #0 Scss raw -> skipped
+                  tag     0..29 "<style is:inline lang=\"scss\">"
+                  content 29..32 "a{}"
+                  doc     29..32 "a{}"
+                #1 Scss raw -> skipped
+                  tag     41..77 "<style lang=\"scss\" IS:INLINE={true}>"
+                  content 77..80 "b{}"
+                  doc     77..80 "b{}"
+                #2 Scss -> Scss
+                  tag     89..118 "<style lang=\"scss\" is:global>"
+                  content 118..121 "c{}"
+                  doc     118..121 "c{}"
+                #3 Scss -> Scss
+                  tag     130..164 "<style lang=\"scss\" data-is:inline>"
+                  content 164..167 "d{}"
+                  doc     164..167 "d{}"
+            "##]],
+        );
+    }
+
+    #[test]
+    fn inline_attribute_is_astro_only() {
+        check(
+            r#"<style is:inline lang="scss">a{}</style>"#,
+            &expect![[r##"
+                #0 Scss -> Scss
+                  tag     0..29 "<style is:inline lang=\"scss\">"
+                  content 29..32 "a{}"
+                  doc     29..32 "a{}"
+            "##]],
+        );
+    }
+
+    #[test]
+    fn astro_multiple_blocks() {
+        check_in(
+            &ASTRO,
+            "---\nimport A from './A.astro';\n---\n<style lang=\"scss\">a{}</style>\n<A>\n  <style lang=\"sass\">\nb\n  c: d\n  </style>\n</A>\n<style>e{}</style>\n<style lang=\"scss\" define:vars={{ accent, gap }}>f{}</style>\n",
+            &expect![[r##"
+                #0 Scss -> Scss
+                  tag     35..54 "<style lang=\"scss\">"
+                  content 54..57 "a{}"
+                  doc     54..57 "a{}"
+                #1 Sass -> Sass
+                  tag     72..91 "<style lang=\"sass\">"
+                  content 91..103 "\nb\n  c: d\n  "
+                  doc     92..103 "b\n  c: d\n  "
+                #2 Css -> skipped
+                  tag     117..124 "<style>"
+                  content 124..127 "e{}"
+                  doc     124..127 "e{}"
+                #3 Scss -> Scss
+                  tag     136..185 "<style lang=\"scss\" define:vars={{ accent, gap }}>"
+                  content 185..188 "f{}"
+                  doc     185..188 "f{}"
+            "##]],
+        );
+    }
+
+    #[test]
+    fn astro_fence_below_the_markup_hides_nothing() {
+        check_in(
+            &ASTRO,
+            "<style lang=\"scss\">a{}</style>\n---\n<style lang=\"scss\">b{}</style>\n---\n<style lang=\"scss\">c{}</style>\n",
+            &expect![[r##"
+                #0 Scss -> Scss
+                  tag     0..19 "<style lang=\"scss\">"
+                  content 19..22 "a{}"
+                  doc     19..22 "a{}"
+                #1 Scss -> Scss
+                  tag     35..54 "<style lang=\"scss\">"
+                  content 54..57 "b{}"
+                  doc     54..57 "b{}"
+                #2 Scss -> Scss
+                  tag     70..89 "<style lang=\"scss\">"
+                  content 89..92 "c{}"
+                  doc     89..92 "c{}"
+            "##]],
         );
     }
 

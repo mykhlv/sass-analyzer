@@ -1,6 +1,12 @@
 import * as fs from "fs";
 import * as path from "path";
-import { ExtensionContext, window, workspace } from "vscode";
+import {
+  ConfigurationTarget,
+  ExtensionContext,
+  extensions,
+  window,
+  workspace,
+} from "vscode";
 import {
   DidChangeConfigurationNotification,
   LanguageClient,
@@ -92,6 +98,40 @@ function buildSettings(
   };
 }
 
+const VOLAR_EXTENSION = "Vue.volar";
+const SCSS_VALIDATE_ASKED = "sass-analyzer.scssValidateAsked";
+
+// Volar's bundled CSS service checks the SCSS of a style block too, and follows
+// `scss.validate`: with it on, every syntax error in a block is reported twice.
+// Asked once per machine, whatever the answer.
+async function offerToTurnOffScssValidate(
+  context: ExtensionContext,
+  languages: string[],
+): Promise<void> {
+  if (
+    !languages.includes("vue") ||
+    context.globalState.get<boolean>(SCSS_VALIDATE_ASKED) ||
+    !extensions.getExtension(VOLAR_EXTENSION) ||
+    workspace.getConfiguration("scss").get<boolean>("validate") === false
+  ) {
+    return;
+  }
+
+  const answer = await window.showInformationMessage(
+    "sass-analyzer reports SCSS errors in Vue style blocks, and so does the " +
+      "Vue extension's built-in CSS validation, so each error shows twice. " +
+      'Set "scss.validate" to false in your user settings?',
+    "Yes",
+    "No",
+  );
+  await context.globalState.update(SCSS_VALIDATE_ASKED, true);
+  if (answer === "Yes") {
+    await workspace
+      .getConfiguration("scss")
+      .update("validate", false, ConfigurationTarget.Global);
+  }
+}
+
 export async function activate(context: ExtensionContext): Promise<void> {
   const serverPath = getServerPath(context);
 
@@ -135,6 +175,12 @@ export async function activate(context: ExtensionContext): Promise<void> {
   }
 
   await client.start();
+
+  void offerToTurnOffScssValidate(context, embeddedLanguages(config)).catch(
+    (error: unknown) => {
+      outputChannel.appendLine(`scss.validate prompt failed: ${String(error)}`);
+    },
+  );
 
   context.subscriptions.push(
     workspace.onDidChangeConfiguration(async (event) => {

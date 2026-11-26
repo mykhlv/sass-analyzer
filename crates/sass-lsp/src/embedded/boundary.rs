@@ -360,6 +360,27 @@ pub(crate) fn document_links(
         .collect()
 }
 
+/// The `src` of the style tags of a host, each a link to the file it names. Their
+/// ranges were taken from the host's own text, so unlike a block's they are
+/// already in its positions.
+pub(crate) fn src_links(hosts: &HostIndex, host: &Uri) -> Vec<DocumentLink> {
+    let Some(entry) = hosts.get(host) else {
+        return Vec::new();
+    };
+    entry
+        .src_links
+        .iter()
+        .filter_map(|link| {
+            Some(DocumentLink {
+                range: link.range,
+                target: Some(link.resolve(host)?),
+                tooltip: Some(link.target.clone()),
+                data: None,
+            })
+        })
+        .collect()
+}
+
 pub(crate) fn code_actions(
     hosts: &HostIndex,
     route: Option<&Route>,

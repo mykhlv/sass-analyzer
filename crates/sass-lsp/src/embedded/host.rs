@@ -1,6 +1,7 @@
 //! The style blocks of each host document, and how those of an open one follow
 //! its edits.
 
+use std::path::Path;
 use std::sync::Arc;
 
 use dashmap::DashMap;
@@ -17,6 +18,7 @@ use crate::DocumentState;
 use crate::symbols;
 use crate::syntax::Syntax;
 use crate::worker;
+use crate::workspace;
 
 #[derive(Clone)]
 pub(crate) struct HostEntry {
@@ -25,7 +27,6 @@ pub(crate) struct HostEntry {
     pub dialect: &'static HostDialect,
     /// The Sass blocks, in the order they stand in the host.
     pub blocks: Vec<BlockSlot>,
-    #[allow(dead_code, reason = "recorded by the scan, not served as links yet")]
     pub src_links: Vec<SrcLink>,
 }
 
@@ -44,11 +45,38 @@ pub(crate) struct BlockSlot {
 
 /// A `<style src="…">`, which holds no styles of its own.
 #[derive(Clone)]
-#[allow(dead_code, reason = "recorded by the scan, not served as links yet")]
 pub(crate) struct SrcLink {
     /// The attribute's value, in the host.
     pub range: Range,
     pub target: String,
+}
+
+impl SrcLink {
+    /// The file the value names from the directory of `host`, when there is one.
+    ///
+    /// A value is a request to the host's bundler, which may as well name a
+    /// package or go through an alias. Only a path to a file that exists is taken
+    /// for one, so that no link leads nowhere.
+    pub(crate) fn resolve(&self, host: &Uri) -> Option<Uri> {
+        let path = &self.target[..self.target.find(['?', '#']).unwrap_or(self.target.len())];
+        if path.is_empty() || Path::new(path).has_root() {
+            return None;
+        }
+        let mut file = workspace::uri_to_path(host)?;
+        file.pop();
+        for segment in path.split('/') {
+            match segment {
+                "" | "." => {}
+                ".." => {
+                    if !file.pop() {
+                        return None;
+                    }
+                }
+                segment => file.push(segment),
+            }
+        }
+        file.is_file().then(|| workspace::path_to_uri(&file))
+    }
 }
 
 pub(crate) type HostIndex = DashMap<Uri, HostEntry>;
