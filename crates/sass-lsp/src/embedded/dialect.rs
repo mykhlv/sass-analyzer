@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use tower_lsp_server::ls_types::Uri;
 
 /// What tells one host format from another, as far as its style blocks go.
@@ -58,6 +60,19 @@ pub(crate) fn dialect_for(uri: &Uri, language_id: Option<&str>) -> Option<&'stat
         .copied()
 }
 
+/// The dialect of a host file on disk, by its extension.
+pub(crate) fn dialect_for_path(path: &Path) -> Option<&'static HostDialect> {
+    let extension = path.extension()?.to_str()?;
+    DIALECTS
+        .iter()
+        .find(|d| {
+            d.extensions
+                .iter()
+                .any(|ext| ext.strip_prefix('.') == Some(extension))
+        })
+        .copied()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -94,6 +109,17 @@ mod tests {
         assert_eq!(dialect("untitled:Untitled-1", Some("astro")), Some(&ASTRO));
         assert_eq!(dialect("untitled:Untitled-1", Some("scss")), None);
         assert_eq!(dialect("untitled:Untitled-1", None), None);
+    }
+
+    #[test]
+    fn by_the_extension_of_a_path() {
+        let dialect = |path: &str| dialect_for_path(Path::new(path));
+        assert_eq!(dialect("/a/App.vue"), Some(&VUE));
+        assert_eq!(dialect("/a/App.svelte"), Some(&SVELTE));
+        assert_eq!(dialect("/a/index.astro"), Some(&ASTRO));
+        assert_eq!(dialect("/a/b.scss"), None);
+        assert_eq!(dialect("/a/vue"), None);
+        assert_eq!(dialect("/a/.vue"), None);
     }
 
     #[test]

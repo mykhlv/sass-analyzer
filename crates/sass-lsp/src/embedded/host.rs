@@ -1,4 +1,5 @@
-//! The style blocks of each open host document, and how they follow its edits.
+//! The style blocks of each host document, and how those of an open one follow
+//! its edits.
 
 use std::sync::Arc;
 
@@ -79,22 +80,69 @@ pub(crate) fn reconcile(
     text: &str,
     dialect: &HostDialect,
 ) -> Reconciled {
-    let line_index = LineIndex::new(text);
-    let position = |offset: TextSize| {
-        let origin = Origin::at(text, &line_index, offset);
-        Position::new(origin.line, origin.character)
-    };
     let prev_blocks = prev.map_or(&[][..], |entry| &entry.blocks);
+    let (found, src_links) = sass_blocks(host, text, dialect);
 
     let mut result = Reconciled {
         blocks: Vec::new(),
         installs: Vec::new(),
         removed: Vec::new(),
-        src_links: Vec::new(),
+        src_links,
     };
+    for (mut slot, block_text) in found {
+        let holds_text = |prev: &&BlockSlot| {
+            prev.syntax == slot.syntax
+                && documents
+                    .get(&prev.key)
+                    .is_some_and(|doc| doc.text == block_text)
+        };
+
+        if let Some(prev) = prev_blocks
+            .iter()
+            .find(|prev| prev.key == slot.key)
+            .filter(holds_text)
+        {
+            slot.diagnostics.clone_from(&prev.diagnostics);
+        } else {
+            let state = prev_blocks
+                .iter()
+                .filter(holds_text)
+                .find_map(|prev| documents.get(&prev.key).map(|doc| restate(&doc, version)))
+                .or_else(|| parse_block(block_text, slot.syntax, version));
+            let Some(state) = state else {
+                tracing::error!(key = ?slot.key, "parser panic");
+                continue;
+            };
+            result.installs.push((slot.key.clone(), state));
+        }
+        result.blocks.push(slot);
+    }
+    result.removed = prev_blocks
+        .iter()
+        .map(|slot| &slot.key)
+        .filter(|key| result.blocks.iter().all(|slot| slot.key != **key))
+        .cloned()
+        .collect();
+    result
+}
+
+/// The Sass blocks of a host's text, each with its slot, not checked yet, and its
+/// own text, and the host's `src` links.
+fn sass_blocks<'t>(
+    host: &Uri,
+    text: &'t str,
+    dialect: &HostDialect,
+) -> (Vec<(BlockSlot, &'t str)>, Vec<SrcLink>) {
+    let line_index = LineIndex::new(text);
+    let position = |offset: TextSize| {
+        let origin = Origin::at(text, &line_index, offset);
+        Position::new(origin.line, origin.character)
+    };
+    let mut blocks = Vec::new();
+    let mut src_links = Vec::new();
     for tag in scan(text, dialect) {
         if let Some(src) = tag.src {
-            result.src_links.push(SrcLink {
+            src_links.push(SrcLink {
                 range: Range::new(position(src.start()), position(src.end())),
                 target: text[usize::from(src.start())..usize::from(src.end())].to_owned(),
             });
@@ -107,48 +155,49 @@ pub(crate) fn reconcile(
         if syntax.is_indented() && has_base_indent(block_text) {
             continue;
         }
-        let key = block_key(host, tag.ordinal);
-        let holds_text = |slot: &&BlockSlot| {
-            slot.syntax == syntax
-                && documents
-                    .get(&slot.key)
-                    .is_some_and(|doc| doc.text == block_text)
-        };
-
-        let diagnostics = if let Some(slot) = prev_blocks
-            .iter()
-            .find(|slot| slot.key == key)
-            .filter(holds_text)
-        {
-            slot.diagnostics.clone()
-        } else {
-            let state = prev_blocks
-                .iter()
-                .filter(holds_text)
-                .find_map(|slot| documents.get(&slot.key).map(|doc| restate(&doc, version)))
-                .or_else(|| parse_block(block_text, syntax, version));
-            let Some(state) = state else {
-                tracing::error!(?key, "parser panic");
-                continue;
-            };
-            result.installs.push((key.clone(), state));
-            None
-        };
-        result.blocks.push(BlockSlot {
-            key,
-            origin: Origin::at(text, &line_index, range.start()),
-            end: position(range.end()),
-            syntax,
-            diagnostics,
-        });
+        blocks.push((
+            BlockSlot {
+                key: block_key(host, tag.ordinal),
+                origin: Origin::at(text, &line_index, range.start()),
+                end: position(range.end()),
+                syntax,
+                diagnostics: None,
+            },
+            block_text,
+        ));
     }
-    result.removed = prev_blocks
-        .iter()
-        .map(|slot| &slot.key)
-        .filter(|key| result.blocks.iter().all(|slot| slot.key != **key))
-        .cloned()
+    (blocks, src_links)
+}
+
+/// A block of a host that is not open, parsed from the host's text on disk.
+pub(crate) struct DiskBlock {
+    pub slot: BlockSlot,
+    pub state: DocumentState,
+}
+
+/// Parse every Sass block of `text`, the text on disk of a host that is not open.
+/// Nothing of such a host is kept in `documents`, as nothing of a stylesheet that
+/// is not open is, so there is no previous state to match the blocks against.
+pub(crate) fn scan_disk(
+    host: &Uri,
+    text: &str,
+    dialect: &HostDialect,
+) -> (Vec<DiskBlock>, Vec<SrcLink>) {
+    let (found, src_links) = sass_blocks(host, text, dialect);
+    let blocks = found
+        .into_iter()
+        .filter_map(|(slot, block_text)| {
+            let state = parse_block(block_text, slot.syntax, 0);
+            if state.is_none() {
+                tracing::error!(key = ?slot.key, "parser panic");
+            }
+            Some(DiskBlock {
+                slot,
+                state: state?,
+            })
+        })
         .collect();
-    result
+    (blocks, src_links)
 }
 
 /// Whether indented Sass is indented as a whole, as a formatter of the host may

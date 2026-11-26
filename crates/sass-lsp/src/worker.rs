@@ -17,7 +17,7 @@ use crate::config::RuntimeConfig;
 use crate::convert::text_range_to_lsp;
 use crate::diagnostics;
 use crate::embedded::boundary::{self, sealed};
-use crate::embedded::host::{self, Reconciled};
+use crate::embedded::host::{self, BlockSlot, DiskBlock, Reconciled};
 use crate::embedded::{self, HostDialect, HostEntry, HostIndex};
 use crate::symbols;
 use crate::syntax::Syntax;
@@ -307,6 +307,108 @@ fn close_host(
     true
 }
 
+/// Whether the host `uri` is open in the editor, whose text then wins over the
+/// disk's.
+fn is_open_host(hosts: &HostIndex, uri: &Uri) -> bool {
+    hosts.get(uri).is_some_and(|entry| entry.version.is_some())
+}
+
+/// Index the Sass blocks of the host `uri` from its text on disk, as a stylesheet
+/// that is not open is indexed: into the module graph alone, with the places of
+/// the blocks kept in `hosts` for answers that name them.
+///
+/// Returns the blocks, for the caller to check once all it indexes is in, or
+/// `None` when the host was left as it was: it is open, its language is not
+/// served, it cannot be read, or it has no Sass block and had none.
+fn index_disk_host(
+    hosts: &HostIndex,
+    module_graph: &workspace::ModuleGraph,
+    runtime_config: &RuntimeConfig,
+    uri: &Uri,
+    path: &Path,
+    dialect: &'static HostDialect,
+) -> Option<Vec<DiskBlock>> {
+    if is_open_host(hosts, uri) || !runtime_config.serves_embedded(dialect.language_ids) {
+        return None;
+    }
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) => {
+            tracing::warn!("failed to read {}: {e}", path.display());
+            return None;
+        }
+    };
+    if text.len() > runtime_config.max_file_size() {
+        return None;
+    }
+    let (blocks, src_links) = host::scan_disk(uri, &text, dialect);
+    let entry = HostEntry {
+        version: None,
+        dialect,
+        blocks: blocks.iter().map(|block| block.slot.clone()).collect(),
+        src_links,
+    };
+    // Under the entry guard: the host may have been opened since the check above.
+    let prev = match hosts.entry(uri.clone()) {
+        Entry::Occupied(open) if open.get().version.is_some() => return None,
+        Entry::Occupied(stored) if blocks.is_empty() => Some(stored.remove()),
+        Entry::Occupied(mut stored) => Some(stored.insert(entry)),
+        Entry::Vacant(_) if blocks.is_empty() => return None,
+        Entry::Vacant(vacant) => {
+            vacant.insert(entry);
+            None
+        }
+    };
+    for slot in prev.iter().flat_map(|entry| &entry.blocks) {
+        if blocks.iter().all(|block| block.slot.key != slot.key) {
+            module_graph.remove_file(&slot.key);
+        }
+    }
+    for DiskBlock { slot, state } in &blocks {
+        module_graph.index_file(
+            &slot.key,
+            state.syntax,
+            state.green.clone(),
+            state.symbols.clone(),
+            state.line_index.clone(),
+            state.text.clone(),
+        );
+    }
+    Some(blocks)
+}
+
+/// Forget a host indexed from disk and its blocks; one that is open stays.
+fn remove_disk_host(hosts: &HostIndex, module_graph: &workspace::ModuleGraph, uri: &Uri) {
+    let Some((_, entry)) = hosts.remove_if(uri, |_, entry| entry.version.is_none()) else {
+        return;
+    };
+    for slot in entry.blocks {
+        module_graph.remove_file(&slot.key);
+    }
+}
+
+/// The diagnostics of a host that is not open, in the host's positions.
+fn disk_host_diagnostics(
+    uri: &Uri,
+    dialect: &HostDialect,
+    blocks: Vec<DiskBlock>,
+    module_graph: &workspace::ModuleGraph,
+) -> Vec<Diagnostic> {
+    let slots: Vec<BlockSlot> = blocks
+        .into_iter()
+        .map(|DiskBlock { mut slot, state }| {
+            slot.diagnostics = Some(document_diagnostics(
+                &slot.key,
+                &state,
+                module_graph,
+                dialect.host_functions,
+            ));
+            slot
+        })
+        .collect();
+    boundary::host_diagnostics(uri, &slots)
+}
+
 /// Publishes the diagnostics of open documents. Those of a block are kept in its
 /// slot instead, and its host is published once, when everything is in.
 struct Outbox<'a> {
@@ -466,7 +568,18 @@ pub(crate) async fn run_worker(
                     }
                     Task::Close { uri } => {
                         pending.remove(&uri);
-                        if !close_host(&documents, &hosts, &module_graph, &uri) {
+                        if close_host(&documents, &hosts, &module_graph, &uri) {
+                            // What the editor held is gone; what the disk holds is
+                            // indexed as for any host that is not open.
+                            if let Some(dialect) = embedded::dialect_for(&uri, None)
+                                && let Some(path) = workspace::uri_to_path(&uri)
+                            {
+                                index_disk_host(
+                                    &hosts, &module_graph, &runtime_config, &uri, &path,
+                                    dialect,
+                                );
+                            }
+                        } else {
                             // Don't remove from module_graph: the file may still be a
                             // dependency of other files (indexed via index_dependency).
                             // VS Code sends didClose for peek previews after
@@ -545,6 +658,9 @@ pub(crate) async fn run_worker(
 /// and a deleted one may be what an import loaded, so their importers and the
 /// documents with unresolved imports are indexed again first. A change to a known
 /// file cannot make an import resolve.
+///
+/// A host that is not open has its blocks indexed again, or dropped with it.
+/// Nothing imports a block, so no other document is affected.
 async fn apply_external_events(
     documents: &DashMap<Uri, DocumentState>,
     hosts: &HostIndex,
@@ -559,6 +675,10 @@ async fn apply_external_events(
     for event in events {
         match event {
             ExternalEvent::Changed { uri, path } => {
+                if let Some(dialect) = embedded::dialect_for(&uri, None) {
+                    index_disk_host(hosts, module_graph, runtime_config, &uri, &path, dialect);
+                    continue;
+                }
                 let is_new = !module_graph.contains(&uri);
                 if apply_external_change(documents, module_graph, runtime_config, &uri, &path) {
                     if is_new {
@@ -571,6 +691,10 @@ async fn apply_external_events(
             }
             ExternalEvent::CssCreated { uri } => new_uris.push(uri),
             ExternalEvent::Deleted { uri } => {
+                if embedded::dialect_for(&uri, None).is_some() {
+                    remove_disk_host(hosts, module_graph, &uri);
+                    continue;
+                }
                 let dependents = module_graph.dependents_of(&uri);
                 if apply_external_delete(documents, module_graph, &uri) {
                     reindex.extend(dependents);
@@ -684,6 +808,13 @@ struct ParsedFile {
     symbols: Arc<symbols::FileSymbols>,
 }
 
+/// A host that is not open, with the blocks its text on disk holds.
+struct ParsedHost {
+    uri: Uri,
+    dialect: &'static HostDialect,
+    blocks: Vec<DiskBlock>,
+}
+
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 async fn check_workspace(
     root: &Path,
@@ -693,7 +824,7 @@ async fn check_workspace(
     module_graph: &workspace::ModuleGraph,
     runtime_config: &RuntimeConfig,
 ) {
-    let files = collect_sass_files(root);
+    let files = collect_sass_files(root, runtime_config);
     if files.is_empty() {
         () = client
             .show_message(
@@ -721,49 +852,55 @@ async fn check_workspace(
     let mut files_with_diags = 0u64;
 
     let mut parsed_files: Vec<ParsedFile> = Vec::with_capacity(files.len());
+    let mut parsed_hosts: Vec<ParsedHost> = Vec::new();
 
     // Phase 1: parse all files, index into module graph
     for (i, path) in files.iter().enumerate() {
         let uri = path_to_uri(path);
 
-        // Skip files already open in editor (use their in-memory version)
-        if documents.contains_key(&uri) {
-            continue;
+        // Files already open in the editor are skipped: their in-memory version
+        // is used.
+        if let Some(dialect) = embedded::dialect_for_path(path) {
+            if let Some(blocks) =
+                index_disk_host(hosts, module_graph, runtime_config, &uri, path, dialect)
+            {
+                parsed_hosts.push(ParsedHost {
+                    uri,
+                    dialect,
+                    blocks,
+                });
+            }
+        } else if !documents.contains_key(&uri)
+            && let Ok(text) = std::fs::read_to_string(path)
+            && text.len() <= max_size
+        {
+            let syntax = Syntax::from_path(path);
+            let Some((green, errors)) = parse_document(&text, syntax) else {
+                continue;
+            };
+            let line_index = LineIndex::new(&text);
+            let file_symbols = {
+                let tree_root = SyntaxNode::new_root(green.clone());
+                Arc::new(symbols::collect_symbols(&tree_root))
+            };
+            module_graph.index_file(
+                &uri,
+                syntax,
+                green.clone(),
+                file_symbols.clone(),
+                line_index.clone(),
+                text.clone(),
+            );
+            parsed_files.push(ParsedFile {
+                uri,
+                syntax,
+                green,
+                errors,
+                line_index,
+                text,
+                symbols: file_symbols,
+            });
         }
-
-        let Ok(text) = std::fs::read_to_string(path) else {
-            continue;
-        };
-        if text.len() > max_size {
-            continue;
-        }
-
-        let syntax = Syntax::from_path(path);
-        let Some((green, errors)) = parse_document(&text, syntax) else {
-            continue;
-        };
-        let line_index = LineIndex::new(&text);
-        let file_symbols = {
-            let tree_root = SyntaxNode::new_root(green.clone());
-            Arc::new(symbols::collect_symbols(&tree_root))
-        };
-        module_graph.index_file(
-            &uri,
-            syntax,
-            green.clone(),
-            file_symbols.clone(),
-            line_index.clone(),
-            text.clone(),
-        );
-        parsed_files.push(ParsedFile {
-            uri,
-            syntax,
-            green,
-            errors,
-            line_index,
-            text,
-            symbols: file_symbols,
-        });
 
         if (i + 1) % 100 == 0 {
             let pct = ((i + 1) as f64 / total as f64 * 50.0) as u32;
@@ -775,7 +912,7 @@ async fn check_workspace(
     }
 
     // Phase 2: run diagnostics on all parsed disk files
-    let disk_total = parsed_files.len();
+    let disk_total = parsed_files.len() + parsed_hosts.len();
     for (i, pf) in parsed_files.iter().enumerate() {
         let mut all_diagnostics = errors_to_diagnostics(&pf.errors, &pf.line_index, &pf.text);
         let semantic = diagnostics::check_file(
@@ -799,6 +936,34 @@ async fn check_workspace(
             let pct = (50.0 + (i + 1) as f64 / disk_total.max(1) as f64 * 40.0) as u32;
             progress
                 .report_with_message(format!("Checking {}/{disk_total}", i + 1), pct)
+                .await;
+            tokio::task::yield_now().await;
+        }
+    }
+
+    // The hosts that are not open, each published once for all its blocks.
+    for (i, parsed) in parsed_hosts.into_iter().enumerate() {
+        let ParsedHost {
+            uri,
+            dialect,
+            blocks,
+        } = parsed;
+        // Opened since it was indexed: the worker publishes the editor's text.
+        if is_open_host(hosts, &uri) {
+            continue;
+        }
+        let all_diagnostics = disk_host_diagnostics(&uri, dialect, blocks, module_graph);
+        if !all_diagnostics.is_empty() {
+            total_diags += all_diagnostics.len() as u64;
+            files_with_diags += 1;
+        }
+        publish(client, uri, all_diagnostics, None).await;
+
+        let checked = parsed_files.len() + i + 1;
+        if checked.is_multiple_of(50) {
+            let pct = (50.0 + checked as f64 / disk_total.max(1) as f64 * 40.0) as u32;
+            progress
+                .report_with_message(format!("Checking {checked}/{disk_total}"), pct)
                 .await;
             tokio::task::yield_now().await;
         }
@@ -838,14 +1003,15 @@ fn path_to_uri(path: &Path) -> Uri {
     workspace::path_to_uri(path)
 }
 
-fn collect_sass_files(root: &Path) -> Vec<PathBuf> {
+/// The stylesheets under `root`, and the host files whose language is served.
+fn collect_sass_files(root: &Path, runtime_config: &RuntimeConfig) -> Vec<PathBuf> {
     let mut files = Vec::new();
-    collect_sass_recursive(root, &mut files);
+    collect_sass_recursive(root, runtime_config, &mut files);
     files.sort();
     files
 }
 
-fn collect_sass_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
+fn collect_sass_recursive(dir: &Path, runtime_config: &RuntimeConfig, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -859,10 +1025,12 @@ fn collect_sass_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
             {
                 continue;
             }
-            collect_sass_recursive(&path, out);
+            collect_sass_recursive(&path, runtime_config, out);
         } else if path
             .extension()
             .is_some_and(|ext| ext == "scss" || ext == "sass")
+            || embedded::dialect_for_path(&path)
+                .is_some_and(|dialect| runtime_config.serves_embedded(dialect.language_ids))
         {
             out.push(path);
         }
@@ -1289,6 +1457,192 @@ mod tests {
         assert_eq!(start_lines(&kept), [1], "an unchanged block was checked");
         assert!(rechecked.is_empty(), "{rechecked:?}");
         assert_eq!(block_parses, 0, "checking a block again parsed it");
+    }
+
+    // ── hosts on disk ───────────────────────────────────────────────
+
+    struct DiskHost {
+        dir: PathBuf,
+        path: PathBuf,
+        host: HostFixture,
+        config: RuntimeConfig,
+    }
+
+    impl DiskHost {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("sass_disk_{name}_{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("App.vue");
+            Self {
+                host: HostFixture::new(workspace::path_to_uri(&path)),
+                dir,
+                path,
+                config: RuntimeConfig::default(),
+            }
+        }
+
+        fn index(&self, text: &str) -> Option<Vec<DiskBlock>> {
+            std::fs::write(&self.path, text).unwrap();
+            index_disk_host(
+                &self.host.hosts,
+                &self.host.graph,
+                &self.config,
+                &self.host.uri,
+                &self.path,
+                &embedded::dialect::VUE,
+            )
+        }
+    }
+
+    impl Drop for DiskHost {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn host_on_disk_is_indexed_into_the_graph_alone() {
+        let disk = DiskHost::new("index");
+        let blocks = disk.index(&format!("<template/>\n{BLOCK}")).unwrap();
+        let host = &disk.host;
+
+        assert_eq!(blocks.len(), 1);
+        assert!(defines(&host.graph, &host.key(0), "a"));
+        assert!(host.documents.is_empty(), "a host on disk is not open");
+        let entry = host.hosts.get(&host.uri).unwrap().clone();
+        assert_eq!(entry.version, None);
+        assert_eq!(entry.blocks[0].origin.line, 2);
+
+        let diagnostics =
+            disk_host_diagnostics(&host.uri, &embedded::dialect::VUE, blocks, &host.graph);
+        assert_eq!(start_lines(&diagnostics), [3]);
+    }
+
+    #[test]
+    fn host_on_disk_follows_its_text() {
+        let disk = DiskHost::new("follow");
+        disk.index(&format!("{BLOCK}{BLOCK}")).unwrap();
+        let host = &disk.host;
+        assert!(host.graph.contains(&host.key(1)));
+
+        let left = disk.index("<style lang=\"scss\">$b: 1;</style>\n").unwrap();
+        assert_eq!(left.len(), 1);
+        assert!(defines(&host.graph, &host.key(0), "b"));
+        assert!(!defines(&host.graph, &host.key(0), "a"));
+        assert!(!host.graph.contains(&host.key(1)));
+
+        let none = disk.index("<style>.css {}</style>\n").unwrap();
+        assert!(none.is_empty());
+        assert!(!host.graph.contains(&host.key(0)));
+        assert!(host.hosts.is_empty(), "a host with no Sass keeps no entry");
+        assert!(disk.index("<template/>\n").is_none());
+    }
+
+    #[test]
+    fn open_host_is_not_indexed_from_disk() {
+        let disk = DiskHost::new("open");
+        let host = &disk.host;
+        host.parse(
+            1,
+            "<style lang=\"scss\">$editor: 1;</style>",
+            Check::Unchecked,
+        )
+        .unwrap();
+
+        assert!(
+            disk.index("<style lang=\"scss\">$disk: 1;</style>")
+                .is_none()
+        );
+        assert!(defines(&host.graph, &host.key(0), "editor"));
+        assert_eq!(host.hosts.get(&host.uri).unwrap().version, Some(1));
+
+        remove_disk_host(&host.hosts, &host.graph, &host.uri);
+        assert!(defines(&host.graph, &host.key(0), "editor"));
+    }
+
+    #[test]
+    fn opening_a_host_indexed_from_disk_replaces_its_blocks() {
+        let disk = DiskHost::new("reopen");
+        disk.index(&format!("{BLOCK}{BLOCK}")).unwrap();
+        let host = &disk.host;
+
+        let opened = host
+            .parse(
+                1,
+                "<style lang=\"scss\">$editor: 1;</style>",
+                Check::Unchecked,
+            )
+            .unwrap();
+        assert!(opened.is_empty(), "{opened:?}");
+        assert!(defines(&host.graph, &host.key(0), "editor"));
+        assert!(!host.graph.contains(&host.key(1)));
+        assert_eq!(host.hosts.get(&host.uri).unwrap().version, Some(1));
+    }
+
+    #[test]
+    fn host_on_disk_of_a_language_not_served_is_left_alone() {
+        let disk = DiskHost::new("unserved");
+        disk.config.apply(
+            &serde_json::from_str(r#"{ "embedded": { "languages": ["svelte"] } }"#).unwrap(),
+        );
+        assert!(disk.index(BLOCK).is_none());
+        assert!(disk.host.hosts.is_empty());
+        assert!(!disk.host.graph.contains(&disk.host.key(0)));
+    }
+
+    #[test]
+    fn host_on_disk_over_the_size_limit_is_left_alone() {
+        let disk = DiskHost::new("large");
+        disk.config
+            .apply(&serde_json::from_str(r#"{ "maxFileSize": 1024 }"#).unwrap());
+        let padding = format!("<!-- {} -->\n", "x".repeat(1024));
+        assert!(disk.index(&format!("{padding}{BLOCK}")).is_none());
+        assert!(disk.host.hosts.is_empty());
+    }
+
+    #[test]
+    fn removed_host_on_disk_leaves_nothing_behind() {
+        let disk = DiskHost::new("remove");
+        disk.index(&format!("{BLOCK}{BLOCK}")).unwrap();
+        let host = &disk.host;
+
+        remove_disk_host(&host.hosts, &host.graph, &host.uri);
+        assert!(host.hosts.is_empty());
+        assert!(!host.graph.contains(&host.key(0)));
+        assert!(!host.graph.contains(&host.key(1)));
+    }
+
+    #[test]
+    fn workspace_files_include_the_hosts_that_are_served() {
+        let dir = std::env::temp_dir().join(format!("sass_collect_{}", std::process::id()));
+        for sub in ["src", "node_modules", ".cache"] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        for file in [
+            "a.scss",
+            "src/App.vue",
+            "src/Page.astro",
+            "src/Card.svelte",
+            "src/main.ts",
+            "node_modules/Dep.vue",
+            ".cache/Old.vue",
+        ] {
+            std::fs::write(dir.join(file), "").unwrap();
+        }
+        let names = |config: &RuntimeConfig| -> Vec<String> {
+            collect_sass_files(&dir, config)
+                .iter()
+                .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+                .collect()
+        };
+        let config = RuntimeConfig::default();
+        let all = names(&config);
+        config.apply(&serde_json::from_str(r#"{ "embedded": { "languages": ["vue"] } }"#).unwrap());
+        let vue = names(&config);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(all, ["a.scss", "App.vue", "Card.svelte", "Page.astro"]);
+        assert_eq!(vue, ["a.scss", "App.vue"]);
     }
 
     // ── try_incremental_or_full ─────────────────────────────────────

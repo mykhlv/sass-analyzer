@@ -82,7 +82,7 @@ pub(crate) enum Task {
 }
 
 pub(crate) enum ExternalEvent {
-    /// A stylesheet created or changed on disk.
+    /// A stylesheet or a host file created or changed on disk.
     Changed {
         uri: Uri,
         path: PathBuf,
@@ -127,8 +127,9 @@ struct Backend {
     /// `did_open`/`did_change`/`did_close`. Used by `did_change_watched_files` to skip
     /// external changes for open files, and to re-parse open files on a settings change.
     source_texts: Arc<DashMap<Uri, OpenText>>,
-    /// The style blocks of each open host document. A block's parsed state is in
-    /// `documents`, under the block's key.
+    /// The style blocks of each host document: one open in the editor, whose
+    /// blocks have their parsed state in `documents` under their keys, or one
+    /// indexed from disk, whose blocks are in the module graph alone.
     hosts: Arc<embedded::HostIndex>,
     module_graph: Arc<workspace::ModuleGraph>,
     runtime_config: Arc<config::RuntimeConfig>,
@@ -467,23 +468,17 @@ impl LanguageServer for Backend {
         let cached = self.module_graph.cached_tree_count();
         tracing::info!(files, cached, "sass-analyzer server initialized");
 
-        // Register file watchers for SCSS/Sass files changed outside the editor, and
-        // for CSS files, which an import may load.
+        // Register file watchers for SCSS/Sass files changed outside the editor, for
+        // CSS files, which an import may load, and for the host files, whose style
+        // blocks are modules too.
         let watch_options = tower_lsp_server::ls_types::DidChangeWatchedFilesRegistrationOptions {
-            watchers: vec![
-                FileSystemWatcher {
-                    glob_pattern: GlobPattern::String("**/*.scss".to_owned()),
+            watchers: ["scss", "sass", "css", "vue", "svelte", "astro"]
+                .into_iter()
+                .map(|extension| FileSystemWatcher {
+                    glob_pattern: GlobPattern::String(format!("**/*.{extension}")),
                     kind: None, // defaults to Create | Change | Delete
-                },
-                FileSystemWatcher {
-                    glob_pattern: GlobPattern::String("**/*.sass".to_owned()),
-                    kind: None,
-                },
-                FileSystemWatcher {
-                    glob_pattern: GlobPattern::String("**/*.css".to_owned()),
-                    kind: None,
-                },
-            ],
+                })
+                .collect(),
         };
         let registration = Registration {
             id: "file-watcher".to_owned(),
@@ -589,6 +584,25 @@ impl LanguageServer for Backend {
         // one, whose version would label this text's diagnostics wrongly.
         for entry in self.source_texts.iter() {
             self.ingest(entry.key().clone(), entry.value(), false, true);
+        }
+
+        // A host indexed from disk whose language is no longer served goes, as an
+        // open one does.
+        let events: Vec<ExternalEvent> = self
+            .hosts
+            .iter()
+            .filter(|entry| {
+                entry.version.is_none()
+                    && !self
+                        .runtime_config
+                        .serves_embedded(entry.dialect.language_ids)
+            })
+            .map(|entry| ExternalEvent::Deleted {
+                uri: entry.key().clone(),
+            })
+            .collect();
+        if !events.is_empty() {
+            self.send(Task::External { events });
         }
 
         tracing::info!("configuration updated");

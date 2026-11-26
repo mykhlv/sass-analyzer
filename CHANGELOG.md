@@ -22,6 +22,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `v-bind()` is not reported as an undefined function. The
   `sass-analyzer.embedded.languages` setting lists the languages this applies to
   (`vue`, `svelte` and `astro` by default)
+- LSP: the Vue, Svelte and Astro files that are not open take part in the workspace as
+  stylesheets on disk do. The server watches them, so a file created, changed or deleted
+  outside the editor has the Sass blocks it holds on disk indexed again or dropped, and
+  their members are found by workspace symbols, references, rename and call hierarchy
+  at their places in the file. `sass-analyzer.checkWorkspace` checks these files too and
+  reports the diagnostics of all the blocks of a file under the file. A closed file is
+  indexed again from disk, and a stylesheet changed on disk republishes the open files
+  whose blocks import it. Only the languages in `sass-analyzer.embedded.languages` are
+  read, within the `maxFileSize` limit, and a file with no Sass block costs one scan
 - LSP: in such a block only what Sass adds is completed: variables, functions, mixins,
   placeholders, module members and `@use` paths. CSS properties and values are left to the
   file's own language server, which would otherwise list them twice; the

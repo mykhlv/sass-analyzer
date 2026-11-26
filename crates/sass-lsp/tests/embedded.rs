@@ -1408,3 +1408,255 @@ async fn svelte_and_astro_blocks_are_found_by_their_own_rules() {
         ["undefined-variable", "undefined-function"]
     );
 }
+
+// ── Hosts on disk ───────────────────────────────────────────────────
+
+impl Server {
+    async fn watched(&mut self, uri: &str, kind: u32) {
+        self.notify(
+            "workspace/didChangeWatchedFiles",
+            json!({ "changes": [{ "uri": uri, "type": kind }] }),
+        )
+        .await;
+    }
+
+    /// The message a progress report ends with, once it does.
+    async fn progress_end(&mut self) -> String {
+        let ended = |message: &Value| {
+            message["method"] == "$/progress" && message["params"]["value"]["kind"] == "end"
+        };
+        loop {
+            if let Some(at) = self.notifications.iter().position(ended) {
+                let message = self.notifications.remove(at);
+                return message["params"]["value"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+            }
+            let message = self.read().await;
+            if message.get("id").is_some() {
+                self.send(&json!({ "jsonrpc": "2.0", "id": message["id"], "result": null }))
+                    .await;
+            } else {
+                self.notifications.push(message);
+            }
+        }
+    }
+
+    /// The workspace symbols named `query`, asked for until `settled` holds of
+    /// them: a watcher event is handled some time after it is sent.
+    async fn symbols_once(&mut self, query: &str, settled: impl Fn(&Value) -> bool) -> Value {
+        for _ in 0..200 {
+            let symbols = self
+                .request("workspace/symbol", json!({ "query": query }))
+                .await;
+            if settled(&symbols) {
+                return symbols;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("the symbols of {query:?} did not settle");
+    }
+}
+
+const CREATED: u32 = 1;
+const CHANGED: u32 = 2;
+const DELETED: u32 = 3;
+
+const DISK_HOST: &str = "<template>\n  <p/>\n</template>\n<style lang=\"scss\">\n@use \"vars\";\n$on-disk: 1px;\n.a { color: vars.$brand; }\n</style>\n";
+
+#[tokio::test]
+async fn host_on_disk_is_a_module_without_being_opened() {
+    let root = TempDir::new("disk_module");
+    root.write("_vars.scss", "$brand: blue;\n");
+    let uri = root.write("A.vue", DISK_HOST);
+    let mut server = Server::start(&root).await;
+    server.watched(&uri, CREATED).await;
+
+    let symbols = server.symbols_once("on-disk", |s| !s.is_null()).await;
+    assert_eq!(symbols.as_array().unwrap().len(), 1, "{symbols}");
+    assert_eq!(symbols[0]["location"]["uri"], uri);
+    assert_eq!(
+        symbols[0]["location"]["range"]["start"],
+        position(at(DISK_HOST, "|$on-disk: 1px;"))
+    );
+
+    let vars = root.uri("_vars.scss");
+    server.open(&vars, "$brand: blue;\n").await;
+    let mut params = at_position(&vars, "$brand: blue;\n", "$br|and");
+    params["context"] = json!({ "includeDeclaration": false });
+    let references = server.request("textDocument/references", params).await;
+    assert_eq!(references.as_array().unwrap().len(), 1, "{references}");
+    assert_eq!(references[0]["uri"], uri);
+    assert_eq!(
+        references[0]["range"]["start"],
+        position(at(DISK_HOST, "vars.|$brand;"))
+    );
+    assert!(
+        server
+            .notifications
+            .iter()
+            .all(|message| message["params"]["uri"] != uri),
+        "a host that is not open was published: {:?}",
+        server.notifications
+    );
+}
+
+#[tokio::test]
+async fn check_workspace_checks_the_hosts_on_disk() {
+    let root = TempDir::new("disk_check");
+    root.write("_vars.scss", "$brand: blue;\n");
+    let text = "<template/>\n<style lang=\"scss\">\n@use \"vars\";\n$checked: vars.$brand;\n.a { color: $nope; width: v-bind(w); }\n</style>\n<style lang=\"sass\">\n.b\n  color: $nope-either\n</style>\n";
+    let uri = root.write("A.vue", text);
+    let plain = root.write(
+        "Plain.vue",
+        "<template/>\n<style>.css { color: $x }</style>\n",
+    );
+    let unserved = root.write(
+        "B.svelte",
+        "<style lang=\"scss\">.a { color: $nope; }</style>\n",
+    );
+    let mut server = Server::start_with(
+        &root,
+        json!({ "embedded": { "languages": ["vue", "astro"] } }),
+    )
+    .await;
+
+    server
+        .request(
+            "workspace/executeCommand",
+            json!({ "command": "sass-analyzer.checkWorkspace" }),
+        )
+        .await;
+    let diagnostics = server.diagnostics(&uri, Value::Null).await;
+    assert_eq!(
+        codes(&diagnostics),
+        ["undefined-variable", "undefined-variable"],
+        "{diagnostics}"
+    );
+    assert_eq!(
+        diagnostics[0]["range"]["start"],
+        position(at(text, "color: |$nope;"))
+    );
+    assert_eq!(
+        diagnostics[1]["range"]["start"],
+        position(at(text, "color: |$nope-either"))
+    );
+    let report = server.progress_end().await;
+    assert_eq!(report, "Checked 3 files — 2 diagnostics in 1 files");
+    let symbols = server.symbols_once("checked", |s| !s.is_null()).await;
+    assert_eq!(symbols[0]["location"]["uri"], uri);
+    assert!(
+        server.notifications.iter().all(|message| {
+            message["params"]["uri"] != plain && message["params"]["uri"] != unserved
+        }),
+        "a host with no Sass block that is served was published: {:?}",
+        server.notifications
+    );
+}
+
+#[tokio::test]
+async fn changed_host_on_disk_is_indexed_again() {
+    let root = TempDir::new("disk_change");
+    root.write("_vars.scss", "$brand: blue;\n");
+    let uri = root.write("A.vue", DISK_HOST);
+    let mut server = Server::start(&root).await;
+    server.watched(&uri, CREATED).await;
+    server.symbols_once("on-disk", |s| !s.is_null()).await;
+
+    let changed = "<style lang=\"scss\">$other: 1;</style>\n<template/>\n<style lang=\"scss\">\n$moved-on-disk: 2px;\n</style>\n";
+    root.write("A.vue", changed);
+    server.watched(&uri, CHANGED).await;
+    let symbols = server.symbols_once("moved-on-disk", |s| !s.is_null()).await;
+    assert_eq!(symbols.as_array().unwrap().len(), 1, "{symbols}");
+    assert_eq!(symbols[0]["location"]["uri"], uri);
+    assert_eq!(
+        symbols[0]["location"]["range"]["start"],
+        position(at(changed, "|$moved-on-disk: 2px;"))
+    );
+    assert_eq!(
+        server
+            .request("workspace/symbol", json!({ "query": "other" }))
+            .await[0]["location"]["range"]["start"],
+        position(at(changed, "|$other: 1;"))
+    );
+}
+
+#[tokio::test]
+async fn deleted_host_on_disk_leaves_the_workspace() {
+    let root = TempDir::new("disk_delete");
+    root.write("_vars.scss", "$brand: blue;\n");
+    let uri = root.write("A.vue", DISK_HOST);
+    let mut server = Server::start(&root).await;
+    server.watched(&uri, CREATED).await;
+    server.symbols_once("on-disk", |s| !s.is_null()).await;
+
+    std::fs::remove_file(root.0.join("A.vue")).unwrap();
+    server.watched(&uri, DELETED).await;
+    server.symbols_once("on-disk", Value::is_null).await;
+
+    let vars = root.uri("_vars.scss");
+    server.open(&vars, "$brand: blue;\n").await;
+    let mut params = at_position(&vars, "$brand: blue;\n", "$br|and");
+    params["context"] = json!({ "includeDeclaration": false });
+    let references = server.request("textDocument/references", params).await;
+    assert!(
+        references.as_array().is_none_or(Vec::is_empty),
+        "{references}"
+    );
+}
+
+#[tokio::test]
+async fn open_host_is_untouched_by_its_file_and_returns_to_it_when_closed() {
+    let root = TempDir::new("disk_open");
+    let uri = root.write("A.vue", "<style lang=\"scss\">$saved: 1;</style>\n");
+    let mut server = Server::start(&root).await;
+    server.watched(&uri, CREATED).await;
+    server.symbols_once("saved", |s| !s.is_null()).await;
+
+    let edited = "<template/>\n<style lang=\"scss\">\n$unsaved: 1;\n</style>\n";
+    assert_eq!(server.open(&uri, edited).await, json!([]));
+    server.watched(&uri, CHANGED).await;
+    let symbols = server.symbols_once("saved", |s| !s.is_null()).await;
+    assert_eq!(symbols.as_array().unwrap().len(), 1, "{symbols}");
+    assert_eq!(symbols[0]["name"], "unsaved");
+
+    assert_eq!(server.close(&uri).await, json!([]));
+    let symbols = server
+        .symbols_once("saved", |s| s[0]["name"] == "saved")
+        .await;
+    assert_eq!(symbols.as_array().unwrap().len(), 1, "{symbols}");
+    assert_eq!(symbols[0]["location"]["uri"], uri);
+}
+
+#[tokio::test]
+async fn stylesheet_changed_on_disk_republishes_the_host_that_imports_it() {
+    let root = TempDir::new("disk_dependency");
+    let vars = root.write("_vars.scss", "$brand: blue;\n");
+    let mut server = Server::start(&root).await;
+    let text = "<template/>\n<style lang=\"scss\">\n@use \"vars\" as *;\n.a { color: $brand; }\n</style>\n<style lang=\"scss\">\n@use \"vars\" as *;\n.b { width: $brand; }\n</style>\n";
+    let uri = root.uri("A.vue");
+    assert_eq!(server.open(&uri, text).await, json!([]));
+
+    root.write("_vars.scss", "$renamed: blue;\n");
+    server.watched(&vars, CHANGED).await;
+    // Once for both of its blocks, under the host's version.
+    let diagnostics = server.diagnostics(&uri, json!(1)).await;
+    assert_eq!(
+        codes(&diagnostics),
+        ["undefined-variable", "undefined-variable"],
+        "{diagnostics}"
+    );
+    assert_eq!(
+        diagnostics[0]["range"]["start"],
+        position(at(text, ".a { color: |$brand; }"))
+    );
+    assert_eq!(
+        diagnostics[1]["range"]["start"],
+        position(at(text, ".b { width: |$brand; }"))
+    );
+
+    root.write("_vars.scss", "$brand: red;\n");
+    server.watched(&vars, CHANGED).await;
+    assert_eq!(server.diagnostics(&uri, json!(1)).await, json!([]));
+}
