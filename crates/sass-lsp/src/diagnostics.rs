@@ -17,6 +17,8 @@ pub(crate) struct SemanticDiagnostic {
     pub(crate) data: Option<serde_json::Value>,
 }
 
+/// `host_functions` are functions that whatever compiles the document after Sass
+/// resolves, as Vue does `v-bind()` in a style block: no undefined Sass functions.
 pub(crate) fn check_file(
     uri: &Uri,
     syntax: Syntax,
@@ -24,6 +26,7 @@ pub(crate) fn check_file(
     module_graph: &workspace::ModuleGraph,
     green: &GreenNode,
     has_parse_errors: bool,
+    host_functions: &[&str],
 ) -> Vec<SemanticDiagnostic> {
     let root = SyntaxNode::new_root(green.clone());
     let mut result = Vec::new();
@@ -32,7 +35,14 @@ pub(crate) fn check_file(
     check_missing_imports(uri, module_graph, &mut result);
     check_arg_count(&root, symbols, module_graph, uri, &mut result);
     if !suppress_undefined {
-        check_undefined(&root, symbols, module_graph, uri, &mut result);
+        check_undefined(
+            &root,
+            symbols,
+            module_graph,
+            uri,
+            host_functions,
+            &mut result,
+        );
     }
     if syntax.is_indented() {
         check_colon_selectors(&root, &mut result);
@@ -419,6 +429,7 @@ fn check_undefined(
     symbols: &FileSymbols,
     module_graph: &workspace::ModuleGraph,
     uri: &Uri,
+    host_functions: &[&str],
     out: &mut Vec<SemanticDiagnostic>,
 ) {
     for sym_ref in &symbols.references {
@@ -428,7 +439,10 @@ fn check_undefined(
         }
 
         // Skip known CSS/global functions
-        if sym_ref.kind == SymbolKind::Function && is_css_global_function(&sym_ref.name) {
+        if sym_ref.kind == SymbolKind::Function
+            && (is_css_global_function(&sym_ref.name)
+                || host_functions.contains(&sym_ref.name.as_str()))
+        {
             continue;
         }
 

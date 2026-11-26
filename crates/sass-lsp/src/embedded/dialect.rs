@@ -11,6 +11,9 @@ pub(crate) struct HostDialect {
     /// Attributes that name the language as a MIME type (`type="text/scss"`),
     /// read when the tag has no `lang`.
     pub extra_lang_attrs: &'static [&'static str],
+    /// Functions the host's compiler resolves, which Sass passes through as plain
+    /// CSS functions and which are therefore no undefined Sass functions.
+    pub host_functions: &'static [&'static str],
 }
 
 pub(crate) static VUE: HostDialect = HostDialect {
@@ -18,6 +21,7 @@ pub(crate) static VUE: HostDialect = HostDialect {
     language_ids: &["vue"],
     has_frontmatter: false,
     extra_lang_attrs: &[],
+    host_functions: &["v-bind"],
 };
 
 pub(crate) static SVELTE: HostDialect = HostDialect {
@@ -25,6 +29,7 @@ pub(crate) static SVELTE: HostDialect = HostDialect {
     language_ids: &["svelte"],
     has_frontmatter: false,
     extra_lang_attrs: &["type"],
+    host_functions: &[],
 };
 
 pub(crate) static ASTRO: HostDialect = HostDialect {
@@ -32,6 +37,7 @@ pub(crate) static ASTRO: HostDialect = HostDialect {
     language_ids: &["astro"],
     has_frontmatter: true,
     extra_lang_attrs: &[],
+    host_functions: &[],
 };
 
 static DIALECTS: [&HostDialect; 3] = [&VUE, &SVELTE, &ASTRO];

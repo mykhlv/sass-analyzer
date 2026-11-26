@@ -5,6 +5,28 @@ All notable changes to sass-analyzer will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Added
+- LSP, extension: Sass in the `<style lang="scss">` and `<style lang="sass">` blocks of Vue
+  single-file components, and of Svelte and Astro files, for the files open in the editor.
+  Each block is a module of its own, as the compilers of those files treat it, and gets
+  diagnostics, completion, hover, go to definition, references, rename, signature help,
+  highlights, code actions, inlay hints, document links, call hierarchy and workspace
+  symbols, with imports resolved from the file's directory. An edit outside the blocks
+  parses no Sass: a block is parsed again only when its own text changes. Nothing is
+  answered outside a Sass block, and semantic tokens, document symbols, folding and
+  selection ranges are not provided for these files at all, so the file's own language
+  server keeps its highlighting and outline. A `<style>` with no `lang`, another language
+  or a `src` is left alone, and so is indented Sass that is indented as a whole. Vue's
+  `v-bind()` is not reported as an undefined function. The
+  `sass-analyzer.embedded.languages` setting lists the languages this applies to
+  (`vue`, `svelte` and `astro` by default)
+- LSP: in such a block only what Sass adds is completed: variables, functions, mixins,
+  placeholders, module members and `@use` paths. CSS properties and values are left to the
+  file's own language server, which would otherwise list them twice; the
+  `sass-analyzer.embedded.cssCompletions` setting turns them on for a setup without one
+
 ## 0.5.0 — 2026-11-12
 
 ### Added

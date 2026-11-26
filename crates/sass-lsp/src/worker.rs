@@ -16,6 +16,9 @@ use tower_lsp_server::ls_types::{Diagnostic, DiagnosticSeverity, Uri};
 use crate::config::RuntimeConfig;
 use crate::convert::text_range_to_lsp;
 use crate::diagnostics;
+use crate::embedded::boundary::{self, sealed};
+use crate::embedded::host::{self, Reconciled};
+use crate::embedded::{self, HostDialect, HostEntry, HostIndex};
 use crate::symbols;
 use crate::syntax::Syntax;
 use crate::workspace;
@@ -41,10 +44,23 @@ pub(crate) fn is_css_file(uri: &Uri) -> bool {
     path.len() >= 4 && path.as_bytes()[path.len() - 4..].eq_ignore_ascii_case(b".css")
 }
 
+#[cfg(test)]
+thread_local! {
+    static PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many documents this thread has parsed in full.
+#[cfg(test)]
+pub(crate) fn parse_count() -> usize {
+    PARSES.with(std::cell::Cell::get)
+}
+
 pub(crate) fn parse_document(
     text: &str,
     syntax: Syntax,
 ) -> Option<(GreenNode, Vec<(String, TextRange)>)> {
+    #[cfg(test)]
+    PARSES.with(|parses| parses.set(parses.get() + 1));
     std::panic::catch_unwind(AssertUnwindSafe(|| syntax.parse(text))).ok()
 }
 
@@ -154,6 +170,7 @@ fn apply_parse(
         module_graph,
         &green,
         !errors.is_empty(),
+        &[],
     );
     all_diagnostics.extend(semantic_to_lsp(semantic, &line_index, &text));
 
@@ -176,6 +193,182 @@ fn apply_parse(
     }
     entry.insert(state);
     Some(all_diagnostics)
+}
+
+/// Which blocks of a host to index in the module graph and check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Check {
+    /// None: the states are stored for the handlers to read at once, and a later
+    /// call indexes them. Indexing reads the disk, which a handler must not.
+    Later,
+    /// Those not checked yet: the new, the changed and the re-keyed.
+    Unchecked,
+    /// Every one, as when the settings that imports resolve by have changed.
+    All,
+}
+
+/// Make the blocks of the host `uri` those of `text`, its version `version`.
+/// Returns the host's diagnostics, or `None` when a newer version is already
+/// stored.
+///
+/// A block whose text did not change is not parsed, and one that was checked
+/// before is not indexed or checked again unless `check` asks for it: its
+/// diagnostics are those kept in its slot, in the place the block has now.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_host_parse(
+    documents: &DashMap<Uri, DocumentState>,
+    hosts: &HostIndex,
+    module_graph: &workspace::ModuleGraph,
+    uri: &Uri,
+    version: i32,
+    text: &str,
+    dialect: &'static HostDialect,
+    check: Check,
+) -> Option<Vec<Diagnostic>> {
+    // Cloned, so that no guard on `hosts` is held while `documents` is read.
+    let prev = hosts.get(uri).map(|entry| entry.clone());
+    if prev
+        .as_ref()
+        .and_then(|entry| entry.version)
+        .is_some_and(|stored| stored > version)
+    {
+        return None;
+    }
+    let Reconciled {
+        mut blocks,
+        installs,
+        removed,
+        src_links,
+    } = embedded::reconcile(uri, version, prev.as_ref(), documents, text, dialect);
+
+    for key in &removed {
+        documents.remove(key);
+        module_graph.remove_file(key);
+    }
+    for (key, state) in installs {
+        documents.insert(key, state);
+    }
+    if check != Check::Later {
+        for slot in &mut blocks {
+            if check == Check::Unchecked
+                && slot.diagnostics.is_some()
+                && module_graph.contains(&slot.key)
+            {
+                continue;
+            }
+            let Some(doc) = documents.get(&slot.key) else {
+                continue;
+            };
+            module_graph.index_file(
+                &slot.key,
+                doc.syntax,
+                doc.green.clone(),
+                doc.symbols.clone(),
+                doc.line_index.clone(),
+                doc.text.clone(),
+            );
+            slot.diagnostics = Some(document_diagnostics(
+                &slot.key,
+                &doc,
+                module_graph,
+                dialect.host_functions,
+            ));
+        }
+    }
+    let diagnostics = boundary::host_diagnostics(uri, &blocks);
+    hosts.insert(
+        uri.clone(),
+        HostEntry {
+            version: Some(version),
+            dialect,
+            blocks,
+            src_links,
+        },
+    );
+    Some(diagnostics)
+}
+
+/// Forget a closed host and its blocks. Nothing can import a block, so unlike a
+/// closed stylesheet it leaves the module graph too. Returns whether `uri` was a
+/// host.
+fn close_host(
+    documents: &DashMap<Uri, DocumentState>,
+    hosts: &HostIndex,
+    module_graph: &workspace::ModuleGraph,
+    uri: &Uri,
+) -> bool {
+    let Some((_, entry)) = hosts.remove(uri) else {
+        return false;
+    };
+    for slot in entry.blocks {
+        documents.remove(&slot.key);
+        module_graph.remove_file(&slot.key);
+    }
+    true
+}
+
+/// Publishes the diagnostics of open documents. Those of a block are kept in its
+/// slot instead, and its host is published once, when everything is in.
+struct Outbox<'a> {
+    client: &'a Client,
+    hosts: &'a HostIndex,
+    touched_hosts: Vec<Uri>,
+}
+
+impl<'a> Outbox<'a> {
+    fn new(client: &'a Client, hosts: &'a HostIndex) -> Self {
+        Self {
+            client,
+            hosts,
+            touched_hosts: Vec::new(),
+        }
+    }
+
+    async fn publish(&mut self, uri: Uri, diagnostics: Vec<Diagnostic>, version: i32) {
+        let Some((host, _)) = embedded::key::split(&uri) else {
+            publish(self.client, uri, diagnostics, Some(version)).await;
+            return;
+        };
+        if let Some(mut entry) = self.hosts.get_mut(&host)
+            && let Some(slot) = entry.blocks.iter_mut().find(|slot| slot.key == uri)
+        {
+            slot.diagnostics = Some(diagnostics);
+            if !self.touched_hosts.contains(&host) {
+                self.touched_hosts.push(host);
+            }
+        }
+    }
+
+    /// Publish the hosts whose blocks were published. Returns whether any was.
+    async fn flush(self) -> bool {
+        let mut published = false;
+        for host in self.touched_hosts {
+            // Computed with the guard released before publishing.
+            let Some((diagnostics, version)) = self.hosts.get(&host).map(|entry| {
+                (
+                    boundary::host_diagnostics(&host, &entry.blocks),
+                    entry.version,
+                )
+            }) else {
+                continue;
+            };
+            publish(self.client, host, diagnostics, version).await;
+            published = true;
+        }
+        published
+    }
+}
+
+/// The one way diagnostics leave the worker: under the URI of a document a client
+/// knows, never a block's.
+async fn publish(client: &Client, uri: Uri, diagnostics: Vec<Diagnostic>, version: Option<i32>) {
+    debug_assert!(
+        !embedded::key::is_block_key(&uri),
+        "diagnostics published under a block key: {uri:?}"
+    );
+    client
+        .publish_diagnostics(uri, sealed(diagnostics), version)
+        .await;
 }
 
 /// Index the on-disk text of `uri` after a file-watcher event. Returns whether
@@ -231,14 +424,23 @@ fn apply_external_delete(
     true
 }
 
+struct PendingParse {
+    version: i32,
+    text: String,
+    incremental: Option<IncrementalEdit>,
+    host: Option<&'static HostDialect>,
+    recheck: bool,
+}
+
 pub(crate) async fn run_worker(
     mut rx: mpsc::UnboundedReceiver<Task>,
     client: Client,
     documents: Arc<DashMap<Uri, DocumentState>>,
+    hosts: Arc<HostIndex>,
     module_graph: Arc<workspace::ModuleGraph>,
     runtime_config: Arc<RuntimeConfig>,
 ) {
-    let mut pending: HashMap<Uri, (i32, String, Option<IncrementalEdit>)> = HashMap::new();
+    let mut pending: HashMap<Uri, PendingParse> = HashMap::new();
     let sleep = tokio::time::sleep(Duration::from_millis(runtime_config.debounce_ms()));
     tokio::pin!(sleep);
     let mut has_pending = false;
@@ -248,36 +450,40 @@ pub(crate) async fn run_worker(
             task = rx.recv() => {
                 let Some(task) = task else { break };
                 match task {
-                    Task::Parse { uri, version, text, incremental } => {
+                    Task::Parse { uri, version, text, incremental, host, recheck } => {
                         // If a previous edit is already pending, the old green is
                         // stale — discard incremental info and fall back to full parse.
-                        let incremental = if pending.contains_key(&uri) {
-                            None
-                        } else {
-                            incremental
-                        };
-                        pending.insert(uri, (version, text, incremental));
+                        let previous = pending.get(&uri);
+                        let incremental = if previous.is_some() { None } else { incremental };
+                        let recheck = recheck || previous.is_some_and(|parse| parse.recheck);
+                        pending.insert(
+                            uri,
+                            PendingParse { version, text, incremental, host, recheck },
+                        );
                         let debounce = Duration::from_millis(runtime_config.debounce_ms());
                         sleep.as_mut().reset(tokio::time::Instant::now() + debounce);
                         has_pending = true;
                     }
                     Task::Close { uri } => {
                         pending.remove(&uri);
-                        documents.remove(&uri);
-                        // Don't remove from module_graph: the file may still be a
-                        // dependency of other files (indexed via index_dependency).
-                        // VS Code sends didClose for peek previews after
-                        // go-to-definition, which would destroy indexed dependencies.
-                        client.publish_diagnostics(uri, vec![], None).await;
+                        if !close_host(&documents, &hosts, &module_graph, &uri) {
+                            // Don't remove from module_graph: the file may still be a
+                            // dependency of other files (indexed via index_dependency).
+                            // VS Code sends didClose for peek previews after
+                            // go-to-definition, which would destroy indexed dependencies.
+                            documents.remove(&uri);
+                        }
+                        publish(&client, uri, vec![], None).await;
                     }
                     Task::External { events } => {
                         apply_external_events(
-                            &documents, &module_graph, &runtime_config, &client, events,
+                            &documents, &hosts, &module_graph, &runtime_config, &client,
+                            events,
                         ).await;
                     }
                     Task::CheckWorkspace { root } => {
                         check_workspace(
-                            &root, &client, &documents, &module_graph,
+                            &root, &client, &documents, &hosts, &module_graph,
                             &runtime_config,
                         ).await;
                     }
@@ -285,7 +491,18 @@ pub(crate) async fn run_worker(
             }
             () = &mut sleep, if has_pending => {
                 let mut new_uris = Vec::new();
-                for (uri, (version, text, incremental)) in pending.drain() {
+                for (uri, parse) in pending.drain() {
+                    let PendingParse { version, text, incremental, host, recheck } = parse;
+                    if let Some(dialect) = host {
+                        let check = if recheck { Check::All } else { Check::Unchecked };
+                        if let Some(diagnostics) = apply_host_parse(
+                            &documents, &hosts, &module_graph, &uri, version, &text, dialect,
+                            check,
+                        ) {
+                            publish(&client, uri, diagnostics, Some(version)).await;
+                        }
+                        continue;
+                    }
                     let is_new = !module_graph.contains(&uri);
                     if let Some(diagnostics) = apply_parse(
                         &documents, &module_graph, &uri, version, text, incremental,
@@ -293,9 +510,7 @@ pub(crate) async fn run_worker(
                         if is_new {
                             new_uris.push(uri.clone());
                         }
-                        client
-                            .publish_diagnostics(uri, diagnostics, Some(version))
-                            .await;
+                        publish(&client, uri, diagnostics, Some(version)).await;
                     }
                 }
                 // A file opened in the editor before the watcher reports it never
@@ -304,7 +519,9 @@ pub(crate) async fn run_worker(
                 if !new_uris.is_empty() {
                     let targets =
                         documents_with_unresolved_imports(&documents, &module_graph, &new_uris);
-                    refresh_documents(&module_graph, &documents, &client, targets, true).await;
+                    refresh_documents(
+                        &module_graph, &documents, &hosts, &client, targets, true,
+                    ).await;
                 }
                 // Tell VS Code to re-request semantic tokens for all open editors.
                 // Without this, tokens requested before parsing finishes get a null
@@ -330,6 +547,7 @@ pub(crate) async fn run_worker(
 /// file cannot make an import resolve.
 async fn apply_external_events(
     documents: &DashMap<Uri, DocumentState>,
+    hosts: &HostIndex,
     module_graph: &workspace::ModuleGraph,
     runtime_config: &RuntimeConfig,
     client: &Client,
@@ -368,8 +586,8 @@ async fn apply_external_events(
         ));
     }
     republish.retain(|uri| !reindex.contains(uri));
-    refresh_documents(module_graph, documents, client, reindex, true).await;
-    refresh_documents(module_graph, documents, client, republish, false).await;
+    refresh_documents(module_graph, documents, hosts, client, reindex, true).await;
+    refresh_documents(module_graph, documents, hosts, client, republish, false).await;
 }
 
 /// Open documents, other than `except`, with an import that does not resolve.
@@ -391,6 +609,7 @@ fn documents_with_unresolved_imports(
 async fn refresh_documents(
     module_graph: &workspace::ModuleGraph,
     documents: &DashMap<Uri, DocumentState>,
+    hosts: &HostIndex,
     client: &Client,
     mut targets: Vec<Uri>,
     reindex: bool,
@@ -398,7 +617,9 @@ async fn refresh_documents(
     targets.sort_by(|a, b| a.as_str().cmp(b.as_str()));
     targets.dedup();
     let mut published = false;
+    let mut outbox = Outbox::new(client, hosts);
     for uri in targets {
+        let host_functions = host::host_functions(hosts, &uri);
         // Computed with the document guard released before publishing.
         let Some((all_diags, version)) = documents.get(&uri).map(|doc| {
             if reindex {
@@ -411,15 +632,17 @@ async fn refresh_documents(
                     doc.text.clone(),
                 );
             }
-            (document_diagnostics(&uri, &doc, module_graph), doc.version)
+            (
+                document_diagnostics(&uri, &doc, module_graph, host_functions),
+                doc.version,
+            )
         }) else {
             continue;
         };
-        client
-            .publish_diagnostics(uri, all_diags, Some(version))
-            .await;
+        outbox.publish(uri, all_diags, version).await;
         published = true;
     }
+    outbox.flush().await;
     if published {
         let c = client.clone();
         tokio::spawn(async move {
@@ -433,6 +656,7 @@ fn document_diagnostics(
     uri: &Uri,
     doc: &DocumentState,
     module_graph: &workspace::ModuleGraph,
+    host_functions: &[&str],
 ) -> Vec<Diagnostic> {
     let mut all_diags = errors_to_diagnostics(&doc.errors, &doc.line_index, &doc.text);
     let semantic = diagnostics::check_file(
@@ -442,6 +666,7 @@ fn document_diagnostics(
         module_graph,
         &doc.green,
         !doc.errors.is_empty(),
+        host_functions,
     );
     all_diags.extend(semantic_to_lsp(semantic, &doc.line_index, &doc.text));
     all_diags
@@ -464,6 +689,7 @@ async fn check_workspace(
     root: &Path,
     client: &Client,
     documents: &DashMap<Uri, DocumentState>,
+    hosts: &HostIndex,
     module_graph: &workspace::ModuleGraph,
     runtime_config: &RuntimeConfig,
 ) {
@@ -559,6 +785,7 @@ async fn check_workspace(
             module_graph,
             &pf.green,
             !pf.errors.is_empty(),
+            &[],
         );
         all_diagnostics.extend(semantic_to_lsp(semantic, &pf.line_index, &pf.text));
 
@@ -566,9 +793,7 @@ async fn check_workspace(
             total_diags += all_diagnostics.len() as u64;
             files_with_diags += 1;
         }
-        client
-            .publish_diagnostics(pf.uri.clone(), all_diagnostics, None)
-            .await;
+        publish(client, pf.uri.clone(), all_diagnostics, None).await;
 
         if (i + 1) % 50 == 0 {
             let pct = (50.0 + (i + 1) as f64 / disk_total.max(1) as f64 * 40.0) as u32;
@@ -583,21 +808,24 @@ async fn check_workspace(
     // Collected first: a shard guard held across the publish below would block a
     // handler writing to that shard, which can keep the client channel from draining.
     let open_uris: Vec<Uri> = documents.iter().map(|entry| entry.key().clone()).collect();
+    let mut outbox = Outbox::new(client, hosts);
     for uri in open_uris {
-        let Some((all_diagnostics, version)) = documents
-            .get(&uri)
-            .map(|doc| (document_diagnostics(&uri, &doc, module_graph), doc.version))
-        else {
+        let host_functions = host::host_functions(hosts, &uri);
+        let Some((all_diagnostics, version)) = documents.get(&uri).map(|doc| {
+            (
+                document_diagnostics(&uri, &doc, module_graph, host_functions),
+                doc.version,
+            )
+        }) else {
             continue;
         };
         if !all_diagnostics.is_empty() {
             total_diags += all_diagnostics.len() as u64;
             files_with_diags += 1;
         }
-        client
-            .publish_diagnostics(uri, all_diagnostics, Some(version))
-            .await;
+        outbox.publish(uri, all_diagnostics, version).await;
     }
+    outbox.flush().await;
 
     progress
         .finish_with_message(format!(
@@ -909,6 +1137,158 @@ mod tests {
 
         assert!(apply_external_delete(&DashMap::new(), &graph, &uri));
         assert!(!defines(&graph, &uri, "a"));
+    }
+
+    // ── apply_host_parse ────────────────────────────────────────────
+
+    struct HostFixture {
+        documents: DashMap<Uri, DocumentState>,
+        hosts: HostIndex,
+        graph: workspace::ModuleGraph,
+        uri: Uri,
+    }
+
+    impl HostFixture {
+        fn new(uri: Uri) -> Self {
+            Self {
+                documents: DashMap::new(),
+                hosts: HostIndex::new(),
+                graph: workspace::ModuleGraph::new(Arc::new(RuntimeConfig::default())),
+                uri,
+            }
+        }
+
+        fn parse(&self, version: i32, text: &str, check: Check) -> Option<Vec<Diagnostic>> {
+            apply_host_parse(
+                &self.documents,
+                &self.hosts,
+                &self.graph,
+                &self.uri,
+                version,
+                text,
+                &embedded::dialect::VUE,
+                check,
+            )
+        }
+
+        fn key(&self, ordinal: u32) -> Uri {
+            embedded::key::block_key(&self.uri, ordinal)
+        }
+    }
+
+    fn start_lines(diagnostics: &[Diagnostic]) -> Vec<u32> {
+        diagnostics.iter().map(|d| d.range.start.line).collect()
+    }
+
+    const BLOCK: &str = "<style lang=\"scss\">\n$a: 1;\n.a { b: $nope; }\n</style>\n";
+
+    #[test]
+    fn edit_outside_the_blocks_of_a_host_parses_nothing() {
+        let host = HostFixture::new("file:///p/App.vue".parse().unwrap());
+        let first = host
+            .parse(1, &format!("<template/>\n{BLOCK}"), Check::Unchecked)
+            .unwrap();
+        assert_eq!(start_lines(&first), [3]);
+        let green = host.documents.get(&host.key(0)).unwrap().green.clone();
+
+        let parses = parse_count();
+        let second = host
+            .parse(
+                2,
+                &format!("<template>\n  <p>typed</p>\n</template>\n{BLOCK}<script/>\n"),
+                Check::Unchecked,
+            )
+            .unwrap();
+        assert_eq!(parse_count(), parses, "an edit of the template parsed Sass");
+        assert_eq!(start_lines(&second), [5], "the diagnostics did not move");
+        assert_eq!(second[0].message, first[0].message);
+        assert_eq!(host.documents.get(&host.key(0)).unwrap().green, green);
+        assert_eq!(host.hosts.get(&host.uri).unwrap().version, Some(2));
+    }
+
+    #[test]
+    fn stale_host_parse_changes_no_state() {
+        let host = HostFixture::new("file:///p/App.vue".parse().unwrap());
+        host.parse(5, BLOCK, Check::Unchecked).unwrap();
+        let stale = host.parse(3, "<style lang=\"scss\">$old: 1;</style>", Check::Unchecked);
+        assert!(stale.is_none(), "a stale parse must not be published");
+        assert!(defines(&host.graph, &host.key(0), "a"));
+        assert!(!defines(&host.graph, &host.key(0), "old"));
+        assert_eq!(host.hosts.get(&host.uri).unwrap().version, Some(5));
+    }
+
+    #[test]
+    fn states_stored_at_once_are_indexed_by_the_next_parse() {
+        let host = HostFixture::new("file:///p/App.vue".parse().unwrap());
+        let stored = host.parse(1, BLOCK, Check::Later).unwrap();
+        assert!(stored.is_empty(), "nothing is checked before it is indexed");
+        assert!(host.documents.contains_key(&host.key(0)));
+        assert!(!host.graph.contains(&host.key(0)));
+
+        let parses = parse_count();
+        let checked = host.parse(1, BLOCK, Check::Unchecked).unwrap();
+        assert_eq!(parse_count(), parses, "the stored state was parsed again");
+        assert_eq!(start_lines(&checked), [2]);
+        assert!(defines(&host.graph, &host.key(0), "a"));
+    }
+
+    #[test]
+    fn removed_block_leaves_the_documents_and_the_graph() {
+        let host = HostFixture::new("file:///p/App.vue".parse().unwrap());
+        host.parse(1, &format!("{BLOCK}{BLOCK}"), Check::Unchecked)
+            .unwrap();
+        assert!(host.graph.contains(&host.key(1)));
+
+        let left = host.parse(2, BLOCK, Check::Unchecked).unwrap();
+        assert_eq!(start_lines(&left), [2]);
+        assert!(!host.documents.contains_key(&host.key(1)));
+        assert!(!host.graph.contains(&host.key(1)));
+        assert!(host.graph.contains(&host.key(0)));
+    }
+
+    #[test]
+    fn closed_host_leaves_nothing_behind() {
+        let host = HostFixture::new("file:///p/App.vue".parse().unwrap());
+        host.parse(1, &format!("{BLOCK}{BLOCK}"), Check::Unchecked)
+            .unwrap();
+
+        assert!(close_host(
+            &host.documents,
+            &host.hosts,
+            &host.graph,
+            &host.uri
+        ));
+        assert!(host.documents.is_empty());
+        assert!(host.hosts.is_empty());
+        assert!(!host.graph.contains(&host.key(0)));
+        assert!(!host.graph.contains(&host.key(1)));
+        assert!(!close_host(
+            &host.documents,
+            &host.hosts,
+            &host.graph,
+            &host.uri
+        ));
+    }
+
+    #[test]
+    fn unchanged_block_is_checked_again_only_when_asked() {
+        let dir = std::env::temp_dir().join(format!("sass_host_recheck_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let host = HostFixture::new(workspace::path_to_uri(&dir.join("App.vue")));
+        let text = "<style lang=\"scss\">\n@use \"late\";\n</style>\n";
+
+        let missing = host.parse(1, text, Check::Unchecked).unwrap();
+        std::fs::write(dir.join("_late.scss"), "$c: red;\n").unwrap();
+        let parses = parse_count();
+        let kept = host.parse(1, text, Check::Unchecked).unwrap();
+        let rechecked = host.parse(1, text, Check::All).unwrap();
+        let block_parses = parse_count() - parses;
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(start_lines(&missing), [1]);
+        assert_eq!(start_lines(&kept), [1], "an unchanged block was checked");
+        assert!(rechecked.is_empty(), "{rechecked:?}");
+        assert_eq!(block_parses, 0, "checking a block again parsed it");
     }
 
     // ── try_incremental_or_full ─────────────────────────────────────

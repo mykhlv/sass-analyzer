@@ -8,11 +8,6 @@ mod convert;
 mod css_properties;
 mod css_values;
 mod diagnostics;
-#[allow(
-    dead_code,
-    unused_imports,
-    reason = "groundwork: nothing routes a host document to its style blocks yet"
-)]
 mod embedded;
 mod folding;
 mod highlights;
@@ -43,19 +38,20 @@ use tower_lsp_server::ls_types::{
     CodeActionParams, CodeActionProviderCapability, CompletionOptions, CompletionParams,
     CompletionResponse, DidChangeConfigurationParams, DidChangeTextDocumentParams,
     DidChangeWatchedFilesParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams,
-    DidSaveTextDocumentParams, DocumentHighlight, DocumentHighlightParams, DocumentLinkOptions,
-    DocumentLinkParams, DocumentSymbolParams, DocumentSymbolResponse, ExecuteCommandOptions,
-    ExecuteCommandParams, FileChangeType, FileSystemWatcher, FoldingRange, FoldingRangeParams,
-    FoldingRangeProviderCapability, GlobPattern, GotoDefinitionParams, GotoDefinitionResponse,
-    Hover, HoverParams, InitializeParams, InitializeResult, InitializedParams, InlayHint,
-    InlayHintParams, Location, OneOf, PrepareRenameResponse, ReferenceParams, Registration,
-    RenameOptions, RenameParams, SelectionRange, SelectionRangeParams,
-    SelectionRangeProviderCapability, SemanticTokenModifier, SemanticTokenType, SemanticTokens,
-    SemanticTokensFullOptions, SemanticTokensLegend, SemanticTokensOptions, SemanticTokensParams,
-    SemanticTokensResult, SemanticTokensServerCapabilities, ServerCapabilities, ServerInfo,
-    SignatureHelp, SignatureHelpOptions, SignatureHelpParams, SymbolInformation,
-    TextDocumentPositionParams, TextDocumentSyncCapability, TextDocumentSyncKind, Uri,
-    WorkDoneProgressOptions, WorkspaceEdit, WorkspaceSymbolParams, WorkspaceSymbolResponse,
+    DidSaveTextDocumentParams, DocumentHighlight, DocumentHighlightParams, DocumentLink,
+    DocumentLinkOptions, DocumentLinkParams, DocumentSymbolParams, DocumentSymbolResponse,
+    ExecuteCommandOptions, ExecuteCommandParams, FileChangeType, FileSystemWatcher, FoldingRange,
+    FoldingRangeParams, FoldingRangeProviderCapability, GlobPattern, GotoDefinitionParams,
+    GotoDefinitionResponse, Hover, HoverParams, InitializeParams, InitializeResult,
+    InitializedParams, InlayHint, InlayHintParams, Location, OneOf, PrepareRenameResponse,
+    ReferenceParams, Registration, RenameOptions, RenameParams, SelectionRange,
+    SelectionRangeParams, SelectionRangeProviderCapability, SemanticTokenModifier,
+    SemanticTokenType, SemanticTokens, SemanticTokensFullOptions, SemanticTokensLegend,
+    SemanticTokensOptions, SemanticTokensParams, SemanticTokensResult,
+    SemanticTokensServerCapabilities, ServerCapabilities, ServerInfo, SignatureHelp,
+    SignatureHelpOptions, SignatureHelpParams, SymbolInformation, TextDocumentPositionParams,
+    TextDocumentSyncCapability, TextDocumentSyncKind, Uri, WorkDoneProgressOptions, WorkspaceEdit,
+    WorkspaceSymbolParams, WorkspaceSymbolResponse,
 };
 use tower_lsp_server::{Client, LanguageServer, LspService, Server};
 
@@ -65,6 +61,12 @@ pub(crate) enum Task {
         version: i32,
         text: String,
         incremental: Option<IncrementalEdit>,
+        /// The dialect of a host document, whose text is not a stylesheet but
+        /// holds some in its style blocks.
+        host: Option<&'static embedded::HostDialect>,
+        /// Index and check the document again even where its text did not
+        /// change, as after a change of the settings that imports resolve by.
+        recheck: bool,
     },
     Close {
         uri: Uri,
@@ -107,7 +109,8 @@ pub(crate) struct IncrementalEdit {
 ///
 /// Two maps hold per-file state at different stages of the pipeline:
 ///
-/// - **`source_texts`** — the latest version and text of each open URI. Updated
+/// - **`source_texts`** — the latest version and text of each open URI, and the
+///   dialect of one that is a host of style blocks. Updated
 ///   synchronously in `did_open`/`did_change`/`did_close`. Used by
 ///   `did_change_watched_files` to skip external changes for open files.
 ///
@@ -123,7 +126,10 @@ struct Backend {
     /// Latest version and text of each open file, updated synchronously in
     /// `did_open`/`did_change`/`did_close`. Used by `did_change_watched_files` to skip
     /// external changes for open files, and to re-parse open files on a settings change.
-    source_texts: Arc<DashMap<Uri, (i32, String)>>,
+    source_texts: Arc<DashMap<Uri, OpenText>>,
+    /// The style blocks of each open host document. A block's parsed state is in
+    /// `documents`, under the block's key.
+    hosts: Arc<embedded::HostIndex>,
     module_graph: Arc<workspace::ModuleGraph>,
     runtime_config: Arc<config::RuntimeConfig>,
     task_tx: mpsc::UnboundedSender<Task>,
@@ -132,6 +138,14 @@ struct Backend {
     workspace_root: RwLock<Option<PathBuf>>,
     /// Every workspace folder, primary first. Captured from `initialize`.
     workspace_folders: RwLock<Vec<PathBuf>>,
+}
+
+/// What the editor last sent of an open document.
+struct OpenText {
+    version: i32,
+    text: String,
+    /// Decided when the document is opened, by its extension or its language.
+    host: Option<&'static embedded::HostDialect>,
 }
 
 pub(crate) struct DocumentState {
@@ -144,6 +158,7 @@ pub(crate) struct DocumentState {
     pub(crate) symbols: Arc<symbols::FileSymbols>,
 }
 
+use embedded::boundary::{self, sealed};
 use navigation::to_lsp_document_symbol;
 use semantic_tokens::{collect_semantic_tokens, delta_encode};
 use worker::run_worker;
@@ -217,6 +232,79 @@ pub(crate) fn compute_allowed_roots(
         }
     }
     roots
+}
+
+impl Backend {
+    /// Take in a text of an open document: store what parses at once, and leave
+    /// the rest to the worker. `recheck` is for a text that did not change.
+    fn ingest(&self, uri: Uri, open: &OpenText, eager: bool, recheck: bool) {
+        let OpenText {
+            version,
+            ref text,
+            host,
+        } = *open;
+        if let Some(dialect) = host {
+            if !self.runtime_config.serves_embedded(dialect.language_ids) {
+                // Not a stylesheet either: whatever was served of it goes.
+                if self.hosts.contains_key(&uri) {
+                    self.send(Task::Close { uri });
+                }
+                return;
+            }
+            if eager {
+                worker::apply_host_parse(
+                    &self.documents,
+                    &self.hosts,
+                    &self.module_graph,
+                    &uri,
+                    version,
+                    text,
+                    dialect,
+                    worker::Check::Later,
+                );
+            }
+        } else if eager {
+            // Eagerly parse and insert into `documents` so that goto-definition,
+            // hover, etc. work immediately — before the debounced worker fires.
+            // Deliberately skips `module_graph.index_file`: cross-file resolution
+            // is deferred to the worker, which overwrites this entry with full
+            // indexing + diagnostics after debounce.
+            let syntax = syntax::Syntax::from_uri(&uri);
+            if let Some((green, errors)) = worker::parse_document(text, syntax) {
+                let line_index = sass_parser::line_index::LineIndex::new(text);
+                let file_symbols = {
+                    let root = SyntaxNode::new_root(green.clone());
+                    Arc::new(symbols::collect_symbols(&root))
+                };
+                self.documents.insert(
+                    uri.clone(),
+                    DocumentState {
+                        version,
+                        syntax,
+                        text: text.clone(),
+                        green,
+                        errors,
+                        line_index,
+                        symbols: file_symbols,
+                    },
+                );
+            }
+        }
+        self.send(Task::Parse {
+            uri,
+            version,
+            text: text.clone(),
+            incremental: None,
+            host,
+            recheck,
+        });
+    }
+
+    fn send(&self, task: Task) {
+        if self.task_tx.send(task).is_err() {
+            tracing::error!("worker channel closed, task dropped");
+        }
+    }
 }
 
 // ── LanguageServer impl ─────────────────────────────────────────────
@@ -422,47 +510,13 @@ impl LanguageServer for Backend {
             );
             return;
         }
-        self.source_texts
-            .insert(doc.uri.clone(), (doc.version, doc.text.clone()));
-
-        // Eagerly parse and insert into `documents` so that goto-definition,
-        // hover, etc. work immediately — before the debounced worker fires.
-        // Deliberately skips `module_graph.index_file`: cross-file resolution
-        // is deferred to the worker, which overwrites this entry with full
-        // indexing + diagnostics after debounce.
-        let syntax = syntax::Syntax::from_uri(&doc.uri);
-        if let Some((green, errors)) = worker::parse_document(&doc.text, syntax) {
-            let line_index = sass_parser::line_index::LineIndex::new(&doc.text);
-            let file_symbols = {
-                let root = SyntaxNode::new_root(green.clone());
-                Arc::new(symbols::collect_symbols(&root))
-            };
-            self.documents.insert(
-                doc.uri.clone(),
-                DocumentState {
-                    version: doc.version,
-                    syntax,
-                    text: doc.text.clone(),
-                    green,
-                    errors,
-                    line_index,
-                    symbols: file_symbols,
-                },
-            );
-        }
-
-        if self
-            .task_tx
-            .send(Task::Parse {
-                uri: doc.uri,
-                version: doc.version,
-                text: doc.text,
-                incremental: None,
-            })
-            .is_err()
-        {
-            tracing::error!("worker channel closed, parse task dropped");
-        }
+        let open = OpenText {
+            version: doc.version,
+            text: doc.text,
+            host: embedded::dialect_for(&doc.uri, Some(&doc.language_id)),
+        };
+        self.ingest(doc.uri.clone(), &open, true, false);
+        self.source_texts.insert(doc.uri, open);
     }
 
     async fn did_change(&self, params: DidChangeTextDocumentParams) {
@@ -487,20 +541,19 @@ impl LanguageServer for Backend {
             return;
         }
 
-        self.source_texts
-            .insert(uri.clone(), (version, text.clone()));
-        if self
-            .task_tx
-            .send(Task::Parse {
-                uri,
-                version,
-                text,
-                incremental: None,
-            })
-            .is_err()
-        {
-            tracing::error!("worker channel closed, parse task dropped");
-        }
+        // A document opened under a language tells nothing by its URI: the
+        // dialect is the one it was opened with.
+        let host = match self.source_texts.get(&uri) {
+            Some(open) => open.host,
+            None => embedded::dialect_for(&uri, None),
+        };
+        let open = OpenText {
+            version,
+            text,
+            host,
+        };
+        self.ingest(uri.clone(), &open, false, false);
+        self.source_texts.insert(uri, open);
     }
 
     async fn did_change_configuration(&self, params: DidChangeConfigurationParams) {
@@ -535,21 +588,7 @@ impl LanguageServer for Backend {
         // The text goes with its own version: `documents` may still hold an older
         // one, whose version would label this text's diagnostics wrongly.
         for entry in self.source_texts.iter() {
-            let uri = entry.key().clone();
-            let (version, text) = entry.value().clone();
-            if self
-                .task_tx
-                .send(Task::Parse {
-                    uri,
-                    version,
-                    text,
-                    incremental: None,
-                })
-                .is_err()
-            {
-                tracing::error!("worker channel closed, config re-parse task dropped");
-                break;
-            }
+            self.ingest(entry.key().clone(), entry.value(), false, true);
         }
 
         tracing::info!("configuration updated");
@@ -588,24 +627,24 @@ impl LanguageServer for Backend {
 
     async fn did_close(&self, params: DidCloseTextDocumentParams) {
         self.source_texts.remove(&params.text_document.uri);
-        if self
-            .task_tx
-            .send(Task::Close {
-                uri: params.text_document.uri,
-            })
-            .is_err()
-        {
-            tracing::error!("worker channel closed, close task dropped");
-        }
+        self.send(Task::Close {
+            uri: params.text_document.uri,
+        });
     }
 
     // ── Thin dispatchers ────────────────────────────────────────────
+
+    // A host document's structure is its own language server's: no tokens, no
+    // symbols, no folds and no selection ranges come from here for one.
 
     async fn semantic_tokens_full(
         &self,
         params: SemanticTokensParams,
     ) -> Result<Option<SemanticTokensResult>> {
         let uri = params.text_document.uri;
+        if boundary::is_embedded(&self.hosts, &uri) {
+            return Ok(None);
+        }
         let Some(doc) = self.documents.get(&uri) else {
             return Ok(None);
         };
@@ -623,6 +662,9 @@ impl LanguageServer for Backend {
         params: DocumentSymbolParams,
     ) -> Result<Option<DocumentSymbolResponse>> {
         let uri = params.text_document.uri;
+        if boundary::is_embedded(&self.hosts, &uri) {
+            return Ok(None);
+        }
         let Some(doc) = self.documents.get(&uri) else {
             return Ok(None);
         };
@@ -635,135 +677,204 @@ impl LanguageServer for Backend {
         Ok(Some(DocumentSymbolResponse::Nested(lsp_symbols)))
     }
 
-    async fn goto_definition(
-        &self,
-        params: GotoDefinitionParams,
-    ) -> Result<Option<GotoDefinitionResponse>> {
-        Ok(navigation::handle_goto_definition(
-            &self.documents,
-            &self.module_graph,
-            params,
-        ))
-    }
-
-    async fn document_link(
-        &self,
-        params: DocumentLinkParams,
-    ) -> Result<Option<Vec<tower_lsp_server::ls_types::DocumentLink>>> {
-        Ok(navigation::handle_document_link(
-            &self.documents,
-            &self.module_graph,
-            params,
-        ))
-    }
-
-    async fn completion(&self, params: CompletionParams) -> Result<Option<CompletionResponse>> {
-        completion::handle(&self.documents, &self.module_graph, params).await
-    }
-
-    async fn hover(&self, params: HoverParams) -> Result<Option<Hover>> {
-        Ok(hover::handle(&self.documents, &self.module_graph, params))
-    }
-
-    async fn references(&self, params: ReferenceParams) -> Result<Option<Vec<Location>>> {
-        Ok(navigation::handle_references(
-            &self.documents,
-            &self.module_graph,
-            params,
-        ))
-    }
-
-    async fn prepare_rename(
-        &self,
-        params: TextDocumentPositionParams,
-    ) -> Result<Option<PrepareRenameResponse>> {
-        Ok(navigation::handle_prepare_rename(
-            &self.documents,
-            &self.module_graph,
-            params,
-        ))
-    }
-
-    async fn rename(&self, params: RenameParams) -> Result<Option<WorkspaceEdit>> {
-        navigation::handle_rename(&self.documents, &self.module_graph, params)
-    }
-
-    async fn signature_help(&self, params: SignatureHelpParams) -> Result<Option<SignatureHelp>> {
-        Ok(signature_help::handle(
-            &self.documents,
-            &self.module_graph,
-            params,
-        ))
-    }
-
     async fn folding_range(&self, params: FoldingRangeParams) -> Result<Option<Vec<FoldingRange>>> {
+        if boundary::is_embedded(&self.hosts, &params.text_document.uri) {
+            return Ok(Some(Vec::new()));
+        }
         Ok(Some(folding::handle_folding_range(&self.documents, params)))
-    }
-
-    async fn document_highlight(
-        &self,
-        params: DocumentHighlightParams,
-    ) -> Result<Option<Vec<DocumentHighlight>>> {
-        Ok(highlights::handle_document_highlight(
-            &self.documents,
-            params,
-        ))
     }
 
     async fn selection_range(
         &self,
         params: SelectionRangeParams,
     ) -> Result<Option<Vec<SelectionRange>>> {
+        if boundary::is_embedded(&self.hosts, &params.text_document.uri) {
+            return Ok(None);
+        }
         Ok(selection::handle_selection_range(&self.documents, params))
     }
 
-    async fn inlay_hint(&self, params: InlayHintParams) -> Result<Option<Vec<InlayHint>>> {
-        Ok(inlay_hints::handle(
+    // Every other request enters through `boundary`, which points one on a host
+    // at the block under its position, and every answer leaves through it.
+
+    async fn goto_definition(
+        &self,
+        mut params: GotoDefinitionParams,
+    ) -> Result<Option<GotoDefinitionResponse>> {
+        let Ok(route) = boundary::enter(&self.hosts, &mut params) else {
+            return Ok(None);
+        };
+        let response =
+            navigation::handle_goto_definition(&self.documents, &self.module_graph, params)
+                .and_then(|r| boundary::goto_definition(&self.hosts, route.as_ref(), r));
+        Ok(sealed(response))
+    }
+
+    async fn document_link(&self, params: DocumentLinkParams) -> Result<Option<Vec<DocumentLink>>> {
+        let Some(routes) = boundary::blocks(&self.hosts, &params.text_document.uri) else {
+            let links =
+                navigation::handle_document_link(&self.documents, &self.module_graph, params)
+                    .map(|links| boundary::document_links(&self.hosts, None, links));
+            return Ok(sealed(links));
+        };
+        let mut links = Vec::new();
+        for route in routes {
+            let mut params = params.clone();
+            params.text_document.uri = route.key.clone();
+            if let Some(found) =
+                navigation::handle_document_link(&self.documents, &self.module_graph, params)
+            {
+                links.extend(boundary::document_links(&self.hosts, Some(&route), found));
+            }
+        }
+        Ok(sealed((!links.is_empty()).then_some(links)))
+    }
+
+    async fn completion(&self, mut params: CompletionParams) -> Result<Option<CompletionResponse>> {
+        let Ok(route) = boundary::enter(&self.hosts, &mut params) else {
+            return Ok(None);
+        };
+        let css = route.is_none() || self.runtime_config.embedded_css_completions();
+        let response = completion::handle(&self.documents, &self.module_graph, params, css).await?;
+        Ok(sealed(
+            response.map(|r| boundary::completion(route.as_ref(), r)),
+        ))
+    }
+
+    async fn hover(&self, mut params: HoverParams) -> Result<Option<Hover>> {
+        let Ok(route) = boundary::enter(&self.hosts, &mut params) else {
+            return Ok(None);
+        };
+        let response = hover::handle(&self.documents, &self.module_graph, params)
+            .map(|h| boundary::hover(route.as_ref(), h));
+        Ok(sealed(response))
+    }
+
+    async fn references(&self, mut params: ReferenceParams) -> Result<Option<Vec<Location>>> {
+        if boundary::enter(&self.hosts, &mut params).is_err() {
+            return Ok(None);
+        }
+        let response = navigation::handle_references(&self.documents, &self.module_graph, params)
+            .map(|locations| boundary::locations(&self.hosts, locations));
+        Ok(sealed(response))
+    }
+
+    async fn prepare_rename(
+        &self,
+        mut params: TextDocumentPositionParams,
+    ) -> Result<Option<PrepareRenameResponse>> {
+        let Ok(route) = boundary::enter(&self.hosts, &mut params) else {
+            return Ok(None);
+        };
+        let response =
+            navigation::handle_prepare_rename(&self.documents, &self.module_graph, params)
+                .map(|r| boundary::prepare_rename(route.as_ref(), r));
+        Ok(sealed(response))
+    }
+
+    async fn rename(&self, mut params: RenameParams) -> Result<Option<WorkspaceEdit>> {
+        if boundary::enter(&self.hosts, &mut params).is_err() {
+            return Ok(None);
+        }
+        let response = navigation::handle_rename(&self.documents, &self.module_graph, params)?
+            .map(|edit| boundary::workspace_edit(&self.hosts, edit));
+        Ok(sealed(response))
+    }
+
+    async fn signature_help(
+        &self,
+        mut params: SignatureHelpParams,
+    ) -> Result<Option<SignatureHelp>> {
+        if boundary::enter(&self.hosts, &mut params).is_err() {
+            return Ok(None);
+        }
+        Ok(sealed(signature_help::handle(
             &self.documents,
             &self.module_graph,
             params,
-        ))
+        )))
+    }
+
+    async fn document_highlight(
+        &self,
+        mut params: DocumentHighlightParams,
+    ) -> Result<Option<Vec<DocumentHighlight>>> {
+        let Ok(route) = boundary::enter(&self.hosts, &mut params) else {
+            return Ok(None);
+        };
+        let response = highlights::handle_document_highlight(&self.documents, params)
+            .map(|h| boundary::highlights(route.as_ref(), h));
+        Ok(sealed(response))
+    }
+
+    async fn inlay_hint(&self, params: InlayHintParams) -> Result<Option<Vec<InlayHint>>> {
+        let Some(requests) = boundary::enter_inlay_hints(&self.hosts, &params) else {
+            let hints = inlay_hints::handle(&self.documents, &self.module_graph, params)
+                .map(|hints| boundary::inlay_hints(&self.hosts, None, hints));
+            return Ok(sealed(hints));
+        };
+        let mut hints = Vec::new();
+        for (route, params) in requests {
+            if let Some(found) = inlay_hints::handle(&self.documents, &self.module_graph, params) {
+                hints.extend(boundary::inlay_hints(&self.hosts, Some(&route), found));
+            }
+        }
+        Ok(sealed((!hints.is_empty()).then_some(hints)))
     }
 
     async fn prepare_call_hierarchy(
         &self,
-        params: CallHierarchyPrepareParams,
+        mut params: CallHierarchyPrepareParams,
     ) -> Result<Option<Vec<CallHierarchyItem>>> {
-        Ok(call_hierarchy::handle_prepare(
-            &self.documents,
-            &self.module_graph,
-            params,
-        ))
+        if boundary::enter(&self.hosts, &mut params).is_err() {
+            return Ok(None);
+        }
+        let response = call_hierarchy::handle_prepare(&self.documents, &self.module_graph, params)
+            .map(|items| boundary::call_items(&self.hosts, items));
+        Ok(sealed(response))
     }
 
     async fn incoming_calls(
         &self,
-        params: CallHierarchyIncomingCallsParams,
+        mut params: CallHierarchyIncomingCallsParams,
     ) -> Result<Option<Vec<CallHierarchyIncomingCall>>> {
-        Ok(call_hierarchy::handle_incoming(&self.module_graph, &params))
+        if boundary::enter_call_item(&self.hosts, &mut params.item).is_err() {
+            return Ok(None);
+        }
+        let response = call_hierarchy::handle_incoming(&self.module_graph, &params)
+            .map(|calls| boundary::incoming_calls(&self.hosts, calls));
+        Ok(sealed(response))
     }
 
     async fn outgoing_calls(
         &self,
-        params: CallHierarchyOutgoingCallsParams,
+        mut params: CallHierarchyOutgoingCallsParams,
     ) -> Result<Option<Vec<CallHierarchyOutgoingCall>>> {
-        Ok(call_hierarchy::handle_outgoing(&self.module_graph, &params))
+        let Ok(route) = boundary::enter_call_item(&self.hosts, &mut params.item) else {
+            return Ok(None);
+        };
+        let response = call_hierarchy::handle_outgoing(&self.module_graph, &params)
+            .map(|calls| boundary::outgoing_calls(&self.hosts, route.as_ref(), calls));
+        Ok(sealed(response))
     }
 
     async fn code_action(
         &self,
-        params: CodeActionParams,
+        mut params: CodeActionParams,
     ) -> Result<Option<Vec<CodeActionOrCommand>>> {
-        Ok(
+        let Ok(route) = boundary::enter_code_action(&self.hosts, &mut params) else {
+            return Ok(None);
+        };
+        let response =
             code_actions::handle_code_action(&self.documents, &self.module_graph, params).map(
                 |actions| {
-                    actions
+                    boundary::code_actions(&self.hosts, route.as_ref(), actions)
                         .into_iter()
                         .map(CodeActionOrCommand::CodeAction)
                         .collect()
                 },
-            ),
-        )
+            );
+        Ok(sealed(response))
     }
 
     async fn execute_command(
@@ -830,12 +941,13 @@ impl LanguageServer for Backend {
 
         scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
         scored.truncate(128);
-        let matches: Vec<SymbolInformation> = scored.into_iter().map(|(_, si)| si).collect();
+        let matches =
+            boundary::symbols(&self.hosts, scored.into_iter().map(|(_, si)| si).collect());
 
         if matches.is_empty() {
             Ok(None)
         } else {
-            Ok(Some(WorkspaceSymbolResponse::Flat(matches)))
+            Ok(Some(WorkspaceSymbolResponse::Flat(sealed(matches))))
         }
     }
 }
@@ -857,6 +969,7 @@ async fn main() {
 
     let (service, socket) = LspService::new(|client| {
         let documents = Arc::new(DashMap::new());
+        let hosts = Arc::new(embedded::HostIndex::new());
         let runtime_config = Arc::new(config::RuntimeConfig::default());
         let module_graph = Arc::new(workspace::ModuleGraph::new(Arc::clone(&runtime_config)));
         let (task_tx, task_rx) = mpsc::unbounded_channel();
@@ -864,6 +977,7 @@ async fn main() {
             task_rx,
             client.clone(),
             Arc::clone(&documents),
+            Arc::clone(&hosts),
             Arc::clone(&module_graph),
             Arc::clone(&runtime_config),
         ));
@@ -871,6 +985,7 @@ async fn main() {
             client,
             documents,
             source_texts: Arc::new(DashMap::new()),
+            hosts,
             module_graph,
             runtime_config,
             task_tx,

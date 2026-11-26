@@ -42,6 +42,20 @@ function resolveVariables(value: string, wsRoot: string): string {
     .replace(/\$\{workspaceRoot\}/g, wsRoot);
 }
 
+const EMBEDDED_LANGUAGES = ["vue", "svelte", "astro"];
+
+// Only the hosts the server knows how to scan: any other language in the
+// setting would have its files sent to the server for nothing.
+function embeddedLanguages(
+  config: ReturnType<typeof workspace.getConfiguration>,
+): string[] {
+  const configured = config.get<string[]>(
+    "embedded.languages",
+    EMBEDDED_LANGUAGES,
+  );
+  return EMBEDDED_LANGUAGES.filter((id) => configured.includes(id));
+}
+
 function buildSettings(
   config: ReturnType<typeof workspace.getConfiguration>,
   primaryRoot: string,
@@ -71,6 +85,10 @@ function buildSettings(
     debounceMs: config.get<number>("debounceMs"),
     maxCachedTrees: config.get<number>("maxCachedTrees"),
     maxCachedSources: config.get<number>("maxCachedSources"),
+    embedded: {
+      languages: embeddedLanguages(config),
+      cssCompletions: config.get<boolean>("embedded.cssCompletions", false),
+    },
   };
 }
 
@@ -90,7 +108,9 @@ export async function activate(context: ExtensionContext): Promise<void> {
   const outputChannel = window.createOutputChannel("sass-analyzer", "log");
 
   const clientOptions: LanguageClientOptions = {
-    documentSelector: [{ language: "scss" }, { language: "sass" }],
+    documentSelector: ["scss", "sass", ...embeddedLanguages(config)].map(
+      (language) => ({ language }),
+    ),
     connectionOptions: {
       maxRestartCount: 4,
     },
