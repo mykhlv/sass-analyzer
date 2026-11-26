@@ -5,6 +5,7 @@ use tower_lsp_server::ls_types::{DiagnosticSeverity, Uri};
 
 use crate::ast_helpers;
 use crate::symbols::{FileSymbols, SymbolKind};
+use crate::syntax::Syntax;
 use crate::workspace;
 
 pub(crate) struct SemanticDiagnostic {
@@ -18,6 +19,7 @@ pub(crate) struct SemanticDiagnostic {
 
 pub(crate) fn check_file(
     uri: &Uri,
+    syntax: Syntax,
     symbols: &FileSymbols,
     module_graph: &workspace::ModuleGraph,
     green: &GreenNode,
@@ -32,7 +34,7 @@ pub(crate) fn check_file(
     if !suppress_undefined {
         check_undefined(&root, symbols, module_graph, uri, &mut result);
     }
-    if crate::worker::is_sass_file(uri) {
+    if syntax.is_indented() {
         check_colon_selectors(&root, &mut result);
     }
 

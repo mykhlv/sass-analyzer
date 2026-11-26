@@ -8,6 +8,12 @@ mod convert;
 mod css_properties;
 mod css_values;
 mod diagnostics;
+#[allow(
+    dead_code,
+    unused_imports,
+    reason = "groundwork: nothing routes a host document to its style blocks yet"
+)]
+mod embedded;
 mod folding;
 mod highlights;
 mod hover;
@@ -18,6 +24,7 @@ mod selection;
 mod semantic_tokens;
 mod signature_help;
 mod symbols;
+mod syntax;
 mod worker;
 mod workspace;
 
@@ -129,6 +136,7 @@ struct Backend {
 
 pub(crate) struct DocumentState {
     pub(crate) version: i32,
+    pub(crate) syntax: syntax::Syntax,
     pub(crate) text: String,
     pub(crate) green: GreenNode,
     pub(crate) errors: Vec<(String, TextRange)>,
@@ -422,9 +430,8 @@ impl LanguageServer for Backend {
         // Deliberately skips `module_graph.index_file`: cross-file resolution
         // is deferred to the worker, which overwrites this entry with full
         // indexing + diagnostics after debounce.
-        if let Some((green, errors)) =
-            worker::parse_document(&doc.text, worker::is_sass_file(&doc.uri))
-        {
+        let syntax = syntax::Syntax::from_uri(&doc.uri);
+        if let Some((green, errors)) = worker::parse_document(&doc.text, syntax) {
             let line_index = sass_parser::line_index::LineIndex::new(&doc.text);
             let file_symbols = {
                 let root = SyntaxNode::new_root(green.clone());
@@ -434,6 +441,7 @@ impl LanguageServer for Backend {
                 doc.uri.clone(),
                 DocumentState {
                     version: doc.version,
+                    syntax,
                     text: doc.text.clone(),
                     green,
                     errors,

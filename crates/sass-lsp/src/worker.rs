@@ -17,6 +17,7 @@ use crate::config::RuntimeConfig;
 use crate::convert::text_range_to_lsp;
 use crate::diagnostics;
 use crate::symbols;
+use crate::syntax::Syntax;
 use crate::workspace;
 use crate::{DocumentState, ExternalEvent, IncrementalEdit, Task};
 
@@ -42,25 +43,21 @@ pub(crate) fn is_css_file(uri: &Uri) -> bool {
 
 pub(crate) fn parse_document(
     text: &str,
-    sass: bool,
+    syntax: Syntax,
 ) -> Option<(GreenNode, Vec<(String, TextRange)>)> {
-    let parse_fn = if sass {
-        sass_parser::parse_sass
-    } else {
-        sass_parser::parse_scss
-    };
-    std::panic::catch_unwind(AssertUnwindSafe(|| parse_fn(text))).ok()
+    std::panic::catch_unwind(AssertUnwindSafe(|| syntax.parse(text))).ok()
 }
 
 pub(crate) fn try_incremental_or_full(
     incremental: Option<IncrementalEdit>,
     text: &str,
-    uri: &Uri,
+    syntax: Syntax,
 ) -> Option<(GreenNode, Vec<(String, TextRange)>)> {
-    let sass = is_sass_file(uri);
     // Incremental reparse uses the SCSS lexer internally, so it's not
     // compatible with indented Sass files — always do a full reparse.
-    if !sass && let Some(inc) = incremental {
+    if syntax == Syntax::Scss
+        && let Some(inc) = incremental
+    {
         let result = sass_parser::reparse::incremental_reparse(
             &inc.old_green,
             &inc.old_errors,
@@ -68,16 +65,12 @@ pub(crate) fn try_incremental_or_full(
             text,
         );
         if let Some(result) = result {
-            tracing::debug!(?uri, "incremental reparse");
+            tracing::debug!("incremental reparse");
             return Some(result);
         }
-        tracing::debug!(?uri, "incremental reparse fell back");
+        tracing::debug!("incremental reparse fell back");
     }
-    let result = parse_document(text, sass);
-    if result.is_none() {
-        tracing::error!(?uri, "parser panic");
-    }
-    result
+    parse_document(text, syntax)
 }
 
 pub(crate) fn errors_to_diagnostics(
@@ -129,10 +122,15 @@ fn apply_parse(
     text: String,
     incremental: Option<IncrementalEdit>,
 ) -> Option<Vec<Diagnostic>> {
-    if documents.get(uri).is_some_and(|s| s.version > version) {
+    let syntax = match documents.get(uri) {
+        Some(stored) if stored.version > version => return None,
+        Some(stored) => stored.syntax,
+        None => Syntax::from_uri(uri),
+    };
+    let Some((green, errors)) = try_incremental_or_full(incremental, &text, syntax) else {
+        tracing::error!(?uri, "parser panic");
         return None;
-    }
-    let (green, errors) = try_incremental_or_full(incremental, &text, uri)?;
+    };
     let line_index = LineIndex::new(&text);
     let mut all_diagnostics = errors_to_diagnostics(&errors, &line_index, &text);
     let file_symbols = {
@@ -142,18 +140,26 @@ fn apply_parse(
 
     module_graph.index_file(
         uri,
+        syntax,
         green.clone(),
         file_symbols.clone(),
         line_index.clone(),
         text.clone(),
     );
 
-    let semantic =
-        diagnostics::check_file(uri, &file_symbols, module_graph, &green, !errors.is_empty());
+    let semantic = diagnostics::check_file(
+        uri,
+        syntax,
+        &file_symbols,
+        module_graph,
+        &green,
+        !errors.is_empty(),
+    );
     all_diagnostics.extend(semantic_to_lsp(semantic, &line_index, &text));
 
     let state = DocumentState {
         version,
+        syntax,
         text,
         green,
         errors,
@@ -197,7 +203,8 @@ fn apply_external_change(
     if text.len() > runtime_config.max_file_size() {
         return false;
     }
-    let Some((green, _errors)) = parse_document(&text, is_sass_file(uri)) else {
+    let syntax = Syntax::from_uri(uri);
+    let Some((green, _errors)) = parse_document(&text, syntax) else {
         return false;
     };
     let line_index = LineIndex::new(&text);
@@ -205,7 +212,7 @@ fn apply_external_change(
         let root = SyntaxNode::new_root(green.clone());
         Arc::new(symbols::collect_symbols(&root))
     };
-    module_graph.index_file(uri, green, file_symbols, line_index, text);
+    module_graph.index_file(uri, syntax, green, file_symbols, line_index, text);
     true
 }
 
@@ -397,6 +404,7 @@ async fn refresh_documents(
             if reindex {
                 module_graph.index_file(
                     &uri,
+                    doc.syntax,
                     doc.green.clone(),
                     doc.symbols.clone(),
                     doc.line_index.clone(),
@@ -429,6 +437,7 @@ fn document_diagnostics(
     let mut all_diags = errors_to_diagnostics(&doc.errors, &doc.line_index, &doc.text);
     let semantic = diagnostics::check_file(
         uri,
+        doc.syntax,
         &doc.symbols,
         module_graph,
         &doc.green,
@@ -442,6 +451,7 @@ fn document_diagnostics(
 
 struct ParsedFile {
     uri: Uri,
+    syntax: Syntax,
     green: GreenNode,
     errors: Vec<(String, TextRange)>,
     line_index: LineIndex,
@@ -502,8 +512,8 @@ async fn check_workspace(
             continue;
         }
 
-        let sass = path.extension().is_some_and(|ext| ext == "sass");
-        let Some((green, errors)) = parse_document(&text, sass) else {
+        let syntax = Syntax::from_path(path);
+        let Some((green, errors)) = parse_document(&text, syntax) else {
             continue;
         };
         let line_index = LineIndex::new(&text);
@@ -513,6 +523,7 @@ async fn check_workspace(
         };
         module_graph.index_file(
             &uri,
+            syntax,
             green.clone(),
             file_symbols.clone(),
             line_index.clone(),
@@ -520,6 +531,7 @@ async fn check_workspace(
         );
         parsed_files.push(ParsedFile {
             uri,
+            syntax,
             green,
             errors,
             line_index,
@@ -542,6 +554,7 @@ async fn check_workspace(
         let mut all_diagnostics = errors_to_diagnostics(&pf.errors, &pf.line_index, &pf.text);
         let semantic = diagnostics::check_file(
             &pf.uri,
+            pf.syntax,
             &pf.symbols,
             module_graph,
             &pf.green,
@@ -688,7 +701,7 @@ mod tests {
 
     #[test]
     fn parse_document_scss_valid() {
-        let result = parse_document(".btn { color: red; }", false);
+        let result = parse_document(".btn { color: red; }", Syntax::Scss);
         assert!(result.is_some());
         let (green, errors) = result.unwrap();
         assert!(errors.is_empty());
@@ -698,7 +711,7 @@ mod tests {
 
     #[test]
     fn parse_document_scss_with_errors() {
-        let result = parse_document("{{ invalid", false);
+        let result = parse_document("{{ invalid", Syntax::Scss);
         assert!(result.is_some());
         let (green, errors) = result.unwrap();
         assert!(
@@ -711,7 +724,7 @@ mod tests {
 
     #[test]
     fn parse_document_sass_syntax() {
-        let result = parse_document(".btn\n  color: red\n", true);
+        let result = parse_document(".btn\n  color: red\n", Syntax::Sass);
         assert!(result.is_some());
         let (green, errors) = result.unwrap();
         assert!(errors.is_empty(), "errors: {errors:?}");
@@ -721,7 +734,7 @@ mod tests {
 
     #[test]
     fn parse_document_empty_input() {
-        let result = parse_document("", false);
+        let result = parse_document("", Syntax::Scss);
         assert!(result.is_some());
         let (_green, errors) = result.unwrap();
         assert!(errors.is_empty());
@@ -902,15 +915,13 @@ mod tests {
 
     #[test]
     fn try_incremental_or_full_no_incremental() {
-        let uri: Uri = "file:///test.scss".parse().unwrap();
-        let result = try_incremental_or_full(None, ".btn { color: red; }", &uri);
+        let result = try_incremental_or_full(None, ".btn { color: red; }", Syntax::Scss);
         assert!(result.is_some());
     }
 
     #[test]
     fn try_incremental_or_full_sass_file_always_full() {
-        let uri: Uri = "file:///test.sass".parse().unwrap();
-        let result = try_incremental_or_full(None, ".btn\n  color: red\n", &uri);
+        let result = try_incremental_or_full(None, ".btn\n  color: red\n", Syntax::Sass);
         assert!(result.is_some());
     }
 }

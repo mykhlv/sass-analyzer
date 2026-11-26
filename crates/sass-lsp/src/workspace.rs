@@ -15,6 +15,7 @@ use tower_lsp_server::ls_types::Uri;
 use crate::builtins;
 use crate::config::RuntimeConfig;
 use crate::symbols::{self, FileSymbols};
+use crate::syntax::Syntax;
 
 /// Namespace binding for an `@use` rule.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,6 +51,7 @@ pub struct ImportEdge {
 /// Invariant: at least one of `green` or `source_text` is always `Some`.
 #[derive(Debug, Clone)]
 pub struct ModuleInfo {
+    pub syntax: Syntax,
     pub symbols: Arc<FileSymbols>,
     pub green: Option<GreenNode>,
     pub line_index: sass_parser::line_index::LineIndex,
@@ -69,7 +71,11 @@ pub struct ModuleInfo {
 
 enum CachedGreen {
     Tree(GreenNode),
-    Evicted { generation: u64, source: String },
+    Evicted {
+        generation: u64,
+        syntax: Syntax,
+        source: String,
+    },
 }
 
 /// Cross-file dependency graph for the SCSS workspace.
@@ -244,19 +250,19 @@ impl ModuleGraph {
     }
 
     /// Get the green tree for a URI, re-parsing from stored source if evicted.
-    /// The parser (SCSS or indented Sass) is chosen by the URI's file extension.
+    /// The parser (SCSS or indented Sass) is the one the file was indexed with.
     fn get_or_reparse_green(&self, uri: &Uri) -> Option<GreenNode> {
-        let (generation, source) = match self.cached_green(uri)? {
+        let (generation, syntax, source) = match self.cached_green(uri)? {
             CachedGreen::Tree(green) => return Some(green),
-            CachedGreen::Evicted { generation, source } => (generation, source),
-        };
-        let parse_fn = if crate::worker::is_sass_file(uri) {
-            sass_parser::parse_sass
-        } else {
-            sass_parser::parse_scss
+            CachedGreen::Evicted {
+                generation,
+                syntax,
+                source,
+            } => (generation, syntax, source),
         };
         let (green, _) =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| parse_fn(&source))).ok()?;
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| syntax.parse(&source)))
+                .ok()?;
         Some(self.store_reparsed(uri, generation, green))
     }
 
@@ -270,6 +276,7 @@ impl ModuleGraph {
         // Invariant: source_text is Some when green is None.
         Some(CachedGreen::Evicted {
             generation: info.generation,
+            syntax: info.syntax,
             source: info.source_text.clone()?,
         })
     }
@@ -314,6 +321,7 @@ impl ModuleGraph {
     pub fn index_file(
         &self,
         uri: &Uri,
+        syntax: Syntax,
         green: GreenNode,
         symbols: Arc<FileSymbols>,
         line_index: sass_parser::line_index::LineIndex,
@@ -328,6 +336,7 @@ impl ModuleGraph {
         self.files.insert(
             uri.clone(),
             ModuleInfo {
+                syntax,
                 symbols,
                 green: Some(green),
                 line_index,
@@ -1392,19 +1401,15 @@ impl ModuleGraph {
             let (green, _) = sass_parser::parse_scss("");
             let line_index = sass_parser::line_index::LineIndex::new("");
             let symbols = Arc::new(FileSymbols::default());
-            self.index_file(uri, green, symbols, line_index, String::new());
+            self.index_file(uri, Syntax::Scss, green, symbols, line_index, String::new());
             return;
         }
         let Ok(source) = std::fs::read_to_string(path) else {
             return;
         };
-        let parse_fn = if path.extension().is_some_and(|ext| ext == "sass") {
-            sass_parser::parse_sass
-        } else {
-            sass_parser::parse_scss
-        };
+        let syntax = Syntax::from_path(path);
         let Some((green, _errors)) =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| parse_fn(&source))).ok()
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| syntax.parse(&source))).ok()
         else {
             return;
         };
@@ -1414,7 +1419,7 @@ impl ModuleGraph {
             Arc::new(symbols::collect_symbols(&root))
         };
         // Full indexing: also resolves imports so @forward chains are tracked.
-        self.index_file(uri, green, file_symbols, line_index, source);
+        self.index_file(uri, syntax, green, file_symbols, line_index, source);
     }
 }
 
@@ -1842,6 +1847,7 @@ mod tests {
         let syms = symbols::collect_symbols(&root);
         let li = sass_parser::line_index::LineIndex::new(source);
         ModuleInfo {
+            syntax: Syntax::Scss,
             symbols: Arc::new(syms),
             green: Some(green),
             line_index: li,
@@ -2651,7 +2657,14 @@ mod tests {
             std::sync::Arc::new(symbols::collect_symbols(&root))
         };
         let uri: Uri = "file:///a.sass".parse().unwrap();
-        graph.index_file(&uri, green, symbols, line_index, source.to_owned());
+        graph.index_file(
+            &uri,
+            Syntax::Sass,
+            green,
+            symbols,
+            line_index,
+            source.to_owned(),
+        );
 
         // Index a second file so the first one's green tree is evicted.
         let other = "$x: 1;\n";
@@ -2664,6 +2677,7 @@ mod tests {
         let other_uri: Uri = "file:///b.scss".parse().unwrap();
         graph.index_file(
             &other_uri,
+            Syntax::Scss,
             other_green,
             other_symbols,
             other_index,
@@ -2687,7 +2701,14 @@ mod tests {
             let root = SyntaxNode::new_root(green.clone());
             std::sync::Arc::new(symbols::collect_symbols(&root))
         };
-        graph.index_file(uri, green, symbols, line_index, source.to_owned());
+        graph.index_file(
+            uri,
+            Syntax::Scss,
+            green,
+            symbols,
+            line_index,
+            source.to_owned(),
+        );
     }
 
     fn graph_caching_one_tree() -> ModuleGraph {
@@ -2710,7 +2731,10 @@ mod tests {
         // A reader finds the tree evicted and re-parses the old source with no
         // guard held; meanwhile the worker indexes a new version, whose tree is
         // then evicted in turn.
-        let Some(CachedGreen::Evicted { generation, source }) = graph.cached_green(&uri) else {
+        let Some(CachedGreen::Evicted {
+            generation, source, ..
+        }) = graph.cached_green(&uri)
+        else {
             panic!("tree should be evicted");
         };
         index_scss(&graph, &uri, "$new: 2;\n");
@@ -2802,7 +2826,7 @@ mod tests {
                 Arc::new(symbols::collect_symbols(&root))
             };
             let uri = path_to_uri(&dir.join(format!("f{i}.scss")));
-            graph.index_file(&uri, green, syms, line_index, src.to_owned());
+            graph.index_file(&uri, Syntax::Scss, green, syms, line_index, src.to_owned());
         }
 
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -2831,7 +2855,7 @@ mod tests {
         )));
         let uri = path_to_uri(&dir.join("main.scss"));
         let line_index = sass_parser::line_index::LineIndex::new(src);
-        graph.index_file(&uri, green, syms, line_index, src.to_owned());
+        graph.index_file(&uri, Syntax::Scss, green, syms, line_index, src.to_owned());
         uri
     }
 
