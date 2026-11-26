@@ -630,13 +630,24 @@ async fn css_file_an_import_loads_exports_no_members() {
 }
 
 /// A `.css` file can be what an import loads, so its creation and deletion are
-/// watched like a stylesheet's.
+/// watched like a stylesheet's, and so is a host file, whose style blocks are
+/// modules.
 #[tokio::test]
-async fn css_files_are_watched() {
+async fn css_and_host_files_are_watched() {
     let (mut reader, mut writer) = spawn_server();
     do_initialize(&mut reader, &mut writer).await;
     let globs = watched_globs(&mut reader, &mut writer).await;
-    assert_eq!(globs, ["**/*.scss", "**/*.sass", "**/*.css"]);
+    assert_eq!(
+        globs,
+        [
+            "**/*.scss",
+            "**/*.sass",
+            "**/*.css",
+            "**/*.vue",
+            "**/*.svelte",
+            "**/*.astro"
+        ]
+    );
 }
 
 /// A new `.css` file clears the error of an import that looked for it, without

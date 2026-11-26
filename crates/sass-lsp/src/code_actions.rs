@@ -16,6 +16,7 @@ use crate::DocumentState;
 use crate::ast_helpers;
 use crate::convert::{lsp_position_to_offset, text_range_to_lsp};
 use crate::symbols::SymbolKind;
+use crate::syntax::Syntax;
 use crate::workspace::{self, ModuleGraph, Namespace};
 
 pub(crate) fn handle_code_action(
@@ -26,6 +27,7 @@ pub(crate) fn handle_code_action(
     let uri = params.text_document.uri;
     let request_range = params.range;
     let doc = documents.get(&uri)?;
+    let syntax = doc.syntax;
     let green = doc.green.clone();
     let text = doc.text.clone();
     let line_index = doc.line_index.clone();
@@ -72,6 +74,7 @@ pub(crate) fn handle_code_action(
         let syms = all_symbols.get_or_insert_with(|| module_graph.all_symbols());
         auto_import_actions(
             &uri,
+            syntax,
             &name,
             kind,
             diag,
@@ -98,8 +101,24 @@ pub(crate) fn handle_code_action(
     );
 
     // Extract refactorings (require non-empty selection)
-    extract_variable_action(&uri, &root, &text, &line_index, request_range, &mut actions);
-    extract_mixin_action(&uri, &root, &text, &line_index, request_range, &mut actions);
+    extract_variable_action(
+        &uri,
+        syntax,
+        &root,
+        &text,
+        &line_index,
+        request_range,
+        &mut actions,
+    );
+    extract_mixin_action(
+        &uri,
+        syntax,
+        &root,
+        &text,
+        &line_index,
+        request_range,
+        &mut actions,
+    );
 
     if actions.is_empty() {
         None
@@ -108,14 +127,10 @@ pub(crate) fn handle_code_action(
     }
 }
 
-/// The text that ends a statement written into `uri`: indented Sass ends a
+/// The text that ends a statement written in `syntax`: indented Sass ends a
 /// statement at the newline, SCSS needs a `;`.
-fn statement_terminator(uri: &Uri) -> &'static str {
-    if crate::worker::is_sass_file(uri) {
-        ""
-    } else {
-        ";"
-    }
+fn statement_terminator(syntax: Syntax) -> &'static str {
+    if syntax.is_indented() { "" } else { ";" }
 }
 
 /// The line break the document already uses, taken from its first one, so that
@@ -174,6 +189,7 @@ fn extract_name_from_message(message: &str) -> Option<String> {
 #[allow(clippy::too_many_arguments)]
 fn auto_import_actions(
     from_uri: &Uri,
+    syntax: Syntax,
     name: &str,
     kind: SymbolKind,
     diagnostic: &Diagnostic,
@@ -213,7 +229,7 @@ fn auto_import_actions(
 
         let eol = line_ending(text);
         let prefix = if needs_newline { eol } else { "" };
-        let terminator = statement_terminator(from_uri);
+        let terminator = statement_terminator(syntax);
         let use_statement = format!("{prefix}@use \"{use_path}\"{terminator}{eol}");
 
         // Qualify the bare reference: $primary → colors.$primary, darken → colors.darken
@@ -619,6 +635,7 @@ fn node_indentation<'a>(text: &'a str, node: &SyntaxNode) -> &'a str {
 
 fn extract_variable_action(
     uri: &Uri,
+    syntax: Syntax,
     root: &SyntaxNode,
     text: &str,
     line_index: &sass_parser::line_index::LineIndex,
@@ -653,7 +670,7 @@ fn extract_variable_action(
     let indent = node_indentation(text, &insert_before);
     let insert_line_start = content_line_start(text, &insert_before);
 
-    let terminator = statement_terminator(uri);
+    let terminator = statement_terminator(syntax);
     let eol = line_ending(text);
     let var_decl = format!("{indent}$new-variable: {expr_text}{terminator}{eol}");
     let insert_pos = text_range_to_lsp(
@@ -790,6 +807,7 @@ fn find_statements_at_range(
 
 fn extract_mixin_action(
     uri: &Uri,
+    syntax: Syntax,
     root: &SyntaxNode,
     text: &str,
     line_index: &sass_parser::line_index::LineIndex,
@@ -817,7 +835,7 @@ fn extract_mixin_action(
     };
 
     let rule_indent = node_indentation(text, &rule_set);
-    let indented = crate::worker::is_sass_file(uri);
+    let indented = syntax.is_indented();
     let Some(body) = mixin_body(text, &block, moved, rule_indent, indented) else {
         return;
     };
@@ -1224,7 +1242,7 @@ mod tests {
             Position::new(sel_end.0, sel_end.1),
         );
         let mut actions = Vec::new();
-        extract_variable_action(&uri, &root, src, &li, range, &mut actions);
+        extract_variable_action(&uri, Syntax::Scss, &root, src, &li, range, &mut actions);
         actions
             .into_iter()
             .flat_map(|a| a.edit.unwrap().changes.unwrap().into_values().flatten())
@@ -1339,7 +1357,7 @@ mod tests {
             Position::new(sel_end.0, sel_end.1),
         );
         let mut actions = Vec::new();
-        extract_mixin_action(&uri, &root, src, &li, range, &mut actions);
+        extract_mixin_action(&uri, Syntax::Scss, &root, src, &li, range, &mut actions);
         actions
             .into_iter()
             .flat_map(|a| a.edit.unwrap().changes.unwrap().into_values().flatten())
@@ -1937,6 +1955,7 @@ mod tests {
 
     type ExtractAction = fn(
         &Uri,
+        Syntax,
         &SyntaxNode,
         &str,
         &sass_parser::line_index::LineIndex,
@@ -1962,6 +1981,7 @@ mod tests {
         let mut actions = Vec::new();
         action(
             &uri,
+            Syntax::Sass,
             &root,
             src,
             &li,
@@ -1987,11 +2007,9 @@ mod tests {
     }
 
     #[test]
-    fn statement_terminator_follows_the_extension() {
-        let sass: Uri = "file:///a/_b.sass".parse().unwrap();
-        let scss: Uri = "file:///a/_b.scss".parse().unwrap();
-        assert_eq!(statement_terminator(&sass), "");
-        assert_eq!(statement_terminator(&scss), ";");
+    fn statement_terminator_follows_the_syntax() {
+        assert_eq!(statement_terminator(Syntax::Sass), "");
+        assert_eq!(statement_terminator(Syntax::Scss), ";");
     }
 
     #[test]
@@ -2257,12 +2275,8 @@ mod tests {
     /// Run extract-to-mixin on `src` as `uri` without requiring a clean parse.
     fn extract_mixin_texts(uri: &str, src: &str, selected: &str) -> Vec<String> {
         let uri: Uri = uri.parse().unwrap();
-        let parse = if crate::worker::is_sass_file(&uri) {
-            sass_parser::parse_sass
-        } else {
-            sass_parser::parse_scss
-        };
-        let root = SyntaxNode::new_root(parse(src).0);
+        let syntax = Syntax::from_uri(&uri);
+        let root = SyntaxNode::new_root(syntax.parse(src).0);
         let li = sass_parser::line_index::LineIndex::new(src);
         let start = src.find(selected).expect("selection not found in source");
         #[allow(clippy::cast_possible_truncation)]
@@ -2272,7 +2286,7 @@ mod tests {
         );
         let mut actions = Vec::new();
         let range = text_range_to_lsp(sel, &li, src);
-        extract_mixin_action(&uri, &root, src, &li, range, &mut actions);
+        extract_mixin_action(&uri, syntax, &root, src, &li, range, &mut actions);
         actions
             .into_iter()
             .flat_map(|a| a.edit.unwrap().changes.unwrap().into_values().flatten())
@@ -2357,19 +2371,18 @@ mod tests {
     /// parses without errors.
     #[test]
     fn extract_mixin_never_loses_text() {
-        type Parse = fn(&str) -> (sass_parser::syntax::GreenNode, Vec<(String, TextRange)>);
         let cases = INVARIANT_SCSS
             .iter()
-            .map(|s| (*s, "file:///t.scss", sass_parser::parse_scss as Parse))
+            .map(|s| (*s, "file:///t.scss", Syntax::Scss))
             .chain(
                 INVARIANT_SASS
                     .iter()
-                    .map(|s| (*s, "file:///t.sass", sass_parser::parse_sass as Parse)),
+                    .map(|s| (*s, "file:///t.sass", Syntax::Sass)),
             );
 
         let (mut tried, mut offered) = (0usize, 0usize);
-        for (src, uri, parse) in cases {
-            let (green, errors) = parse(src);
+        for (src, uri, syntax) in cases {
+            let (green, errors) = syntax.parse(src);
             assert!(
                 errors.is_empty(),
                 "input has parse errors: {errors:?}\n{src}"
@@ -2387,7 +2400,7 @@ mod tests {
                         TextRange::new(TextSize::from(start as u32), TextSize::from(end as u32));
                     let mut actions = Vec::new();
                     let range = text_range_to_lsp(sel, &li, src);
-                    extract_mixin_action(&uri, &root, src, &li, range, &mut actions);
+                    extract_mixin_action(&uri, syntax, &root, src, &li, range, &mut actions);
                     for action in actions {
                         offered += 1;
                         let edits: Vec<TextEdit> = action
@@ -2405,7 +2418,7 @@ mod tests {
                             .filter(|l| l.contains("new-mixin"))
                             .collect();
                         let mut scaffold = added.join("");
-                        if !crate::worker::is_sass_file(&uri) {
+                        if !syntax.is_indented() {
                             scaffold.push('}');
                         }
                         let context =
@@ -2415,7 +2428,7 @@ mod tests {
                             sorted_visible_chars(&[src, &scaffold]),
                             "visible text changed for {context}"
                         );
-                        let (_, errors) = parse(&result);
+                        let (_, errors) = syntax.parse(&result);
                         assert!(errors.is_empty(), "parse errors {errors:?} for {context}");
                     }
                 }

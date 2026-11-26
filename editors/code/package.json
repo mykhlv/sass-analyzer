@@ -1,7 +1,7 @@
 {
   "name": "sass-analyzer",
   "displayName": "sass-analyzer",
-  "description": "Fast SCSS and Sass language support: diagnostics, completions, go to definition, hover, rename, and more — powered by a hand-written Rust parser.",
+  "description": "Fast SCSS and Sass language support, also in the style blocks of Vue, Svelte and Astro files: diagnostics, completions, go to definition, hover, rename, and more — powered by a hand-written Rust parser.",
   "version": "0.5.0",
   "publisher": "mykhlv",
   "license": "MIT",
@@ -19,6 +19,9 @@
     "scss",
     "sass",
     "css",
+    "vue",
+    "svelte",
+    "astro",
     "language-server",
     "lsp",
     "intellisense",
@@ -50,7 +53,10 @@
   ],
   "activationEvents": [
     "onLanguage:scss",
-    "onLanguage:sass"
+    "onLanguage:sass",
+    "onLanguage:vue",
+    "onLanguage:svelte",
+    "onLanguage:astro"
   ],
   "extensionKind": [
     "workspace"
@@ -65,6 +71,33 @@
         ],
         "extensions": [
           ".sass"
+        ]
+      },
+      {
+        "id": "vue",
+        "aliases": [
+          "Vue"
+        ],
+        "extensions": [
+          ".vue"
+        ]
+      },
+      {
+        "id": "svelte",
+        "aliases": [
+          "Svelte"
+        ],
+        "extensions": [
+          ".svelte"
+        ]
+      },
+      {
+        "id": "astro",
+        "aliases": [
+          "Astro"
+        ],
+        "extensions": [
+          ".astro"
         ]
       }
     ],
@@ -138,6 +171,29 @@
           "type": "boolean",
           "default": true,
           "description": "Report an error on a @use, @forward or @import whose stylesheet cannot be found. Turn off when a custom importer resolves URLs the server cannot."
+        },
+        "sass-analyzer.embedded.languages": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "vue",
+              "svelte",
+              "astro"
+            ]
+          },
+          "uniqueItems": true,
+          "default": [
+            "vue",
+            "svelte",
+            "astro"
+          ],
+          "description": "Languages in whose files the <style lang=\"scss\"> and <style lang=\"sass\"> blocks get Sass language support. Reload the window to apply a change."
+        },
+        "sass-analyzer.embedded.cssCompletions": {
+          "type": "boolean",
+          "default": false,
+          "description": "Complete CSS properties and values in the style blocks of Vue, Svelte and Astro files. Off by default, as the language server of those files completes them: only what Sass adds is completed. Turn on when no such server is installed."
         },
         "sass-analyzer.maxFileSize": {
           "type": "integer",

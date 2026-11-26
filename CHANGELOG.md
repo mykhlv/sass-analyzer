@@ -5,6 +5,47 @@ All notable changes to sass-analyzer will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Added
+- LSP, extension: Sass in the `<style lang="scss">` and `<style lang="sass">` blocks of Vue
+  single-file components, and of Svelte and Astro files, for the files open in the editor.
+  Each block is a module of its own, as the compilers of those files treat it, and gets
+  diagnostics, completion, hover, go to definition, references, rename, signature help,
+  highlights, code actions, inlay hints, document links, call hierarchy and workspace
+  symbols, with imports resolved from the file's directory. An edit outside the blocks
+  parses no Sass: a block is parsed again only when its own text changes. Nothing is
+  answered outside a Sass block, and semantic tokens, document symbols, folding and
+  selection ranges are not provided for these files at all, so the file's own language
+  server keeps its highlighting and outline. A `<style>` with no `lang`, another language
+  or a `src` is left alone, and so is indented Sass that is indented as a whole. Vue's
+  `v-bind()` is not reported as an undefined function. The
+  `sass-analyzer.embedded.languages` setting lists the languages this applies to
+  (`vue`, `svelte` and `astro` by default)
+- LSP: the Vue, Svelte and Astro files that are not open take part in the workspace as
+  stylesheets on disk do. The server watches them, so a file created, changed or deleted
+  outside the editor has the Sass blocks it holds on disk indexed again or dropped, and
+  their members are found by workspace symbols, references, rename and call hierarchy
+  at their places in the file. `sass-analyzer.checkWorkspace` checks these files too and
+  reports the diagnostics of all the blocks of a file under the file. A closed file is
+  indexed again from disk, and a stylesheet changed on disk republishes the open files
+  whose blocks import it. Only the languages in `sass-analyzer.embedded.languages` are
+  read, within the `maxFileSize` limit, and a file with no Sass block costs one scan
+- LSP: in such a block only what Sass adds is completed: variables, functions, mixins,
+  placeholders, module members and `@use` paths. CSS properties and values are left to the
+  file's own language server, which would otherwise list them twice; the
+  `sass-analyzer.embedded.cssCompletions` setting turns them on for a setup without one
+- LSP: the `src` of a `<style src="./a.scss">` tag in a Vue, Svelte or Astro file is a
+  document link to the file it names, resolved from the directory of the file it is in.
+  A value that names no file there, as a package or a bundler alias, is no link
+- LSP: an Astro `<style is:inline>` is left alone whatever its `lang`, as Astro does not
+  compile such a tag
+- Extension: with the Vue extension installed, a one-time offer to set `scss.validate`
+  to `false`, which stops that extension's CSS service from reporting the syntax errors
+  of a Sass block a second time
+- Extension: the README covers Vue, Svelte and Astro: what counts as a Sass block, what
+  is left to the file's own language server, and the setup for Neovim, Helix and Zed
+
 ## 0.5.0 — 2026-11-12
 
 ### Added
