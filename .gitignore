@@ -24,6 +24,7 @@ crates/sass-parser/fuzz/artifacts/
 /test-corpus/bulma-sass/
 /test-corpus/vuetify/
 /test-corpus/quasar/
+/test-corpus/element-plus/
 /test-corpus/sass-corpus-baseline.actual.txt
 /test-corpus/scss-corpus-baseline.actual.txt
 /test-corpus/sass-spec-shapes.actual.txt
