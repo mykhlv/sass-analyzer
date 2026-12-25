@@ -26,7 +26,7 @@ Built for monorepos and large codebases where existing SCSS extensions slow down
 
 - **Document symbols** -- outline view (Ctrl+Shift+O / Cmd+Shift+O) with all declarations in the current file
 - **Workspace symbols** -- search across all SCSS files (Ctrl+T / Cmd+T)
-- **Document links** -- clickable `@use`, `@forward`, and `@import` paths
+- **Document links** -- clickable `@use`, `@forward`, and `@import` paths, and the `src` of a `<style src="./a.scss">` tag
 
 ### Diagnostics & highlighting
 
@@ -48,6 +48,8 @@ Built for monorepos and large codebases where existing SCSS extensions slow down
 | `sass-analyzer.importAliases` | `{}` | Map of import prefixes to target directories. Arrays map one alias to multiple directories (monorepos). |
 | `sass-analyzer.prependImports` | `[]` | Modules implicitly `@use`d in every file (e.g. for Vite `additionalData`). |
 | `sass-analyzer.reportUnresolvedImports` | `true` | Report an error on a `@use`, `@forward` or `@import` whose stylesheet cannot be found. Turn off when a custom importer resolves URLs the server cannot. |
+| `sass-analyzer.embedded.languages` | `["vue", "svelte", "astro"]` | Languages in whose files the `<style lang="scss">` and `<style lang="sass">` blocks get Sass support. Reload the window to apply a change. |
+| `sass-analyzer.embedded.cssCompletions` | `false` | Complete CSS properties and values in those blocks too. Off by default, as the file's own language server completes them. |
 | `sass-analyzer.maxFileSize` | `2000000` | Maximum file size in bytes the server will parse. |
 | `sass-analyzer.debounceMs` | `50` | Delay in ms before re-parsing after an edit. |
 | `sass-analyzer.maxCachedTrees` | `200` | Maximum number of parse trees kept in memory. |
@@ -93,6 +95,126 @@ A bare package URL, as `@use "bootstrap/scss/functions"`, is looked up in `node_
 Where there is none, as with Yarn Plug'n'Play or before `npm install`, the import is
 reported as unresolved. If the project's own importer loads such URLs, turn the report off
 with `"sass-analyzer.reportUnresolvedImports": false`.
+
+## Vue, Svelte and Astro
+
+Sass in the style blocks of `.vue`, `.svelte` and `.astro` files gets the same support as a
+stylesheet: diagnostics, completion, hover, go to definition, references, rename, signature
+help, highlights, code actions, inlay hints, document links, call hierarchy and workspace
+symbols. Imports resolve from the file's directory, and each block is a module of its own,
+as the compilers of these files treat it.
+
+What counts as a Sass block:
+
+| | Vue | Svelte | Astro |
+|---|-----|--------|-------|
+| Language attribute | `lang="scss"`, `lang="sass"` | `lang`, or `type="text/scss"`, `type="text/sass"` | `lang="scss"`, `lang="sass"` |
+| Left alone | | | a `---` frontmatter script, and a `<style is:inline>`, which Astro does not compile |
+| Not reported as undefined | `v-bind()` | | |
+
+In all three, a `<style>` with no `lang`, with another language or with a `src` is left
+alone, and so is anything in a comment or a `<script>`. A `src` that names a file relative
+to the component is a link to that file. Indented Sass that is indented as a whole, as a
+formatter may leave it under the tag, is skipped rather than reported as wrongly indented.
+
+### Alongside the Vue, Svelte and Astro extensions
+
+sass-analyzer is meant to run next to the file's own language server (Vue - Official,
+Svelte for VS Code, Astro), not in its place. It answers only inside a Sass block, and
+leaves to that server what belongs to the whole file:
+
+- **Left to the file's server**: semantic highlighting, the outline, folding and selection
+  ranges, and everything in the template and the script.
+- **CSS completions** in a block are left to it as well, since it lists properties and
+  values already. Only what Sass adds is completed: variables, functions, mixins,
+  placeholders, module members and `@use` paths. Without such a server, turn on
+  `sass-analyzer.embedded.cssCompletions`.
+- **Variables of the same block may be listed twice** in completion, once by each server.
+  The file's server knows only the block it is in; the entry from sass-analyzer is the
+  one that also covers `@use`d modules.
+
+**Turn off the built-in SCSS validation.** The Vue extension checks the SCSS of a style
+block with VS Code's CSS service, so a syntax error there is reported twice, and that
+service knows nothing of `sass-analyzer.importAliases` or `prependImports`. It follows the
+`scss.validate` setting, which also governs VS Code's own validation of `.scss` files:
+
+```jsonc
+// settings.json
+{
+  "scss.validate": false
+}
+```
+
+When the Vue extension is installed and the setting is not off, sass-analyzer offers once
+to set it.
+
+**Bundler settings apply to blocks as they do to stylesheets**, and matter more here, as a
+component rarely imports its variables itself: Vite's `additionalData` maps to
+`sass-analyzer.prependImports` and an `@/` alias to `sass-analyzer.importAliases`. See
+[Mirroring bundler settings](#mirroring-bundler-settings).
+
+### Other editors
+
+The server is the `sass-lsp` binary, speaking LSP over stdio. It tells a Vue, Svelte or
+Astro file by its extension, so an editor only has to send it these files along with the
+stylesheets, next to the file's own server. Settings go in the initialization options,
+under the names of the table above without the `sass-analyzer.` prefix.
+
+**Neovim** (0.11 or later):
+
+```lua
+vim.lsp.config("sass_analyzer", {
+  cmd = { "sass-lsp" },
+  filetypes = { "scss", "sass", "vue", "svelte", "astro" },
+  root_markers = { "package.json", ".git" },
+  init_options = {
+    importAliases = { ["@"] = "src" },
+    prependImports = { "@/styles/variables" },
+  },
+})
+vim.lsp.enable("sass_analyzer")
+```
+
+**Helix**, in `languages.toml`. A `language-servers` list replaces the default one, so
+keep the servers `hx --health vue` shows and add this one:
+
+```toml
+[language-server.sass-analyzer]
+command = "sass-lsp"
+
+[[language]]
+name = "scss"
+language-servers = ["sass-analyzer"]
+
+[[language]]
+name = "vue"
+language-servers = ["vuels", "sass-analyzer"]
+
+[[language]]
+name = "svelte"
+language-servers = ["svelteserver", "sass-analyzer"]
+
+[[language]]
+name = "astro"
+language-servers = ["astro-ls", "sass-analyzer"]
+```
+
+**Zed** starts only the language servers an extension registers, and there is no
+sass-analyzer extension for Zed yet. One that registers `sass-lsp` has to list `Vue.js`,
+`Svelte` and `Astro` among its languages next to `SCSS`; the server is then put beside the
+file's own in `settings.json`:
+
+```jsonc
+{
+  "languages": {
+    "Vue.js": { "language_servers": ["sass-analyzer", "..."] }
+  }
+}
+```
+
+`${workspaceFolder}` is expanded by the VS Code extension only. The server takes a relative
+`loadPaths` entry or `importAliases` target from the workspace root, so these editors need
+no variable for it.
 
 ## Architecture
 

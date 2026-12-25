@@ -175,6 +175,26 @@ if want quasar; then
     fi
 fi
 
+# ── Element Plus (Vue SFC with <style lang="scss">) ─────────────────
+ELEMENT_PLUS_VERSION="2.14.8"
+ELEMENT_PLUS_DIR="$SCRIPT_DIR/element-plus"
+
+if want element-plus; then
+    if [ -d "$ELEMENT_PLUS_DIR/packages" ]; then
+        echo "element-plus already downloaded at $ELEMENT_PLUS_DIR"
+    else
+        echo "downloading element-plus $ELEMENT_PLUS_VERSION..."
+        TMPDIR=$(mktemp -d)
+        curl -fsSL --retry 5 --retry-all-errors "https://github.com/element-plus/element-plus/archive/refs/tags/${ELEMENT_PLUS_VERSION}.tar.gz" \
+            | tar xz -C "$TMPDIR"
+        mkdir -p "$ELEMENT_PLUS_DIR"
+        mv "$TMPDIR/element-plus-${ELEMENT_PLUS_VERSION}/packages" "$ELEMENT_PLUS_DIR/packages"
+        mv "$TMPDIR/element-plus-${ELEMENT_PLUS_VERSION}/docs" "$ELEMENT_PLUS_DIR/docs"
+        rm -rf "$TMPDIR"
+        echo "element-plus extracted to $ELEMENT_PLUS_DIR"
+    fi
+fi
+
 # ── sass-spec ──────────────────────────────────────────────────────
 SASS_SPEC_COMMIT="63a0becd13d3639a60669d8b710e75b282415047"
 SASS_SPEC_DIR="$SCRIPT_DIR/sass-spec"

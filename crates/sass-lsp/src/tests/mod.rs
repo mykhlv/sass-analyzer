@@ -158,6 +158,7 @@ fn spawn_server() -> (tokio::io::DuplexStream, tokio::io::DuplexStream) {
 
     let (service, socket) = LspService::new(|client| {
         let documents = Arc::new(DashMap::new());
+        let hosts = Arc::new(crate::embedded::HostIndex::new());
         let runtime_config = Arc::new(config::RuntimeConfig::default());
         let module_graph = Arc::new(workspace::ModuleGraph::new(Arc::clone(&runtime_config)));
         let (task_tx, task_rx) = mpsc::unbounded_channel();
@@ -165,6 +166,7 @@ fn spawn_server() -> (tokio::io::DuplexStream, tokio::io::DuplexStream) {
             task_rx,
             client.clone(),
             Arc::clone(&documents),
+            Arc::clone(&hosts),
             Arc::clone(&module_graph),
             Arc::clone(&runtime_config),
         ));
@@ -172,6 +174,7 @@ fn spawn_server() -> (tokio::io::DuplexStream, tokio::io::DuplexStream) {
             client,
             documents,
             source_texts: Arc::new(DashMap::new()),
+            hosts,
             module_graph,
             runtime_config,
             task_tx,

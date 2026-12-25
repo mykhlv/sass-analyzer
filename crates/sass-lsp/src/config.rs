@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use serde::Deserialize;
@@ -14,6 +15,9 @@ const DEFAULT_DEBOUNCE_MS: u64 = 50;
 const DEFAULT_MAX_CACHED_TREES: usize = 200;
 /// Default maximum number of source texts cached in the module graph.
 const DEFAULT_MAX_CACHED_SOURCES: usize = 200;
+
+/// Languages whose style blocks are served unless the settings say otherwise.
+const DEFAULT_EMBEDDED_LANGUAGES: [&str; 3] = ["vue", "svelte", "astro"];
 
 /// Lower bound for `max_file_size`; below this the server would silently parse nothing.
 const MIN_MAX_FILE_SIZE: usize = 1024;
@@ -36,6 +40,30 @@ pub struct SassAnalyzerConfig {
     pub max_cached_trees: Option<usize>,
     pub max_cached_sources: Option<usize>,
     pub report_unresolved_imports: Option<bool>,
+    pub embedded: EmbeddedConfig,
+}
+
+/// Settings for Sass in the `<style>` blocks of other languages' documents.
+#[derive(Debug, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct EmbeddedConfig {
+    /// Language ids of the documents whose style blocks are served.
+    pub languages: Vec<String>,
+    /// Whether to complete CSS properties and values in a block, which the
+    /// document's own language server usually does.
+    pub css_completions: bool,
+}
+
+impl Default for EmbeddedConfig {
+    fn default() -> Self {
+        Self {
+            languages: DEFAULT_EMBEDDED_LANGUAGES
+                .iter()
+                .map(|&id| id.to_owned())
+                .collect(),
+            css_completions: false,
+        }
+    }
 }
 
 /// A single alias target: either one path or an array of paths.
@@ -65,6 +93,8 @@ pub struct RuntimeConfig {
     max_cached_trees: AtomicUsize,
     max_cached_sources: AtomicUsize,
     report_unresolved_imports: AtomicBool,
+    embedded_languages: RwLock<Vec<String>>,
+    embedded_css_completions: AtomicBool,
 }
 
 impl Default for RuntimeConfig {
@@ -75,6 +105,8 @@ impl Default for RuntimeConfig {
             max_cached_trees: AtomicUsize::new(DEFAULT_MAX_CACHED_TREES),
             max_cached_sources: AtomicUsize::new(DEFAULT_MAX_CACHED_SOURCES),
             report_unresolved_imports: AtomicBool::new(true),
+            embedded_languages: RwLock::new(EmbeddedConfig::default().languages),
+            embedded_css_completions: AtomicBool::new(false),
         }
     }
 }
@@ -98,6 +130,19 @@ impl RuntimeConfig {
 
     pub fn report_unresolved_imports(&self) -> bool {
         self.report_unresolved_imports.load(Ordering::Relaxed)
+    }
+
+    /// Whether the style blocks of documents in any of `language_ids` are served.
+    pub fn serves_embedded(&self, language_ids: &[&str]) -> bool {
+        self.embedded_languages
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .any(|id| language_ids.contains(&id.as_str()))
+    }
+
+    pub fn embedded_css_completions(&self) -> bool {
+        self.embedded_css_completions.load(Ordering::Relaxed)
     }
 
     /// Apply values from a deserialized config, using defaults for unset fields.
@@ -134,6 +179,12 @@ impl RuntimeConfig {
             config.report_unresolved_imports.unwrap_or(true),
             Ordering::Relaxed,
         );
+        self.embedded_languages
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone_from(&config.embedded.languages);
+        self.embedded_css_completions
+            .store(config.embedded.css_completions, Ordering::Relaxed);
     }
 }
 
@@ -197,5 +248,37 @@ mod tests {
         assert_eq!(config.debounce_ms(), 100);
         assert_eq!(config.max_cached_trees(), 50);
         assert_eq!(config.max_cached_sources(), 50);
+    }
+
+    #[test]
+    fn embedded_settings_default_to_every_host_and_no_css_completions() {
+        let config = RuntimeConfig::default();
+        assert!(config.serves_embedded(&["vue"]));
+        assert!(config.serves_embedded(&["svelte"]));
+        assert!(config.serves_embedded(&["astro"]));
+        assert!(!config.serves_embedded(&["html"]));
+        assert!(!config.embedded_css_completions());
+
+        config.apply(&serde_json::from_str("{}").unwrap());
+        assert!(config.serves_embedded(&["vue"]));
+        assert!(!config.embedded_css_completions());
+    }
+
+    #[test]
+    fn embedded_settings_are_applied() {
+        let config = RuntimeConfig::default();
+        config.apply(
+            &serde_json::from_str(
+                r#"{ "embedded": { "languages": ["svelte"], "cssCompletions": true } }"#,
+            )
+            .unwrap(),
+        );
+        assert!(!config.serves_embedded(&["vue"]));
+        assert!(config.serves_embedded(&["svelte"]));
+        assert!(config.embedded_css_completions());
+
+        config.apply(&serde_json::from_str(r#"{ "embedded": { "languages": [] } }"#).unwrap());
+        assert!(!config.serves_embedded(&["svelte"]));
+        assert!(!config.embedded_css_completions());
     }
 }

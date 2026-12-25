@@ -384,10 +384,13 @@ pub(crate) fn symbol_to_completion_item(
 
 // ── Handler ─────────────────────────────────────────────────────────
 
+/// Without `css`, only what Sass adds is completed: the properties of CSS and the
+/// keywords of their values are left out.
 pub(crate) async fn handle(
     documents: &DashMap<Uri, DocumentState>,
     module_graph: &Arc<ModuleGraph>,
     params: CompletionParams,
+    css: bool,
 ) -> tower_lsp_server::jsonrpc::Result<Option<CompletionResponse>> {
     let uri = params.text_document_position.text_document.uri;
     let position = params.text_document_position.position;
@@ -451,6 +454,7 @@ pub(crate) async fn handle(
             }
             return Ok(Some(CompletionResponse::Array(items)));
         }
+        CompletionContext::PropertyName(_) if !css => return Ok(None),
         CompletionContext::PropertyName(partial) => {
             let mut scored: Vec<(u32, &str)> = css_properties::CSS_PROPERTIES
                 .iter()
@@ -475,12 +479,15 @@ pub(crate) async fn handle(
             return Ok(Some(CompletionResponse::Array(items)));
         }
         CompletionContext::PropertyValue(ref prop_name, ref partial) => {
-            let prop_values = css_values::values_for_property(prop_name);
-            let all_values: Vec<&str> = prop_values
-                .iter()
-                .chain(css_values::GLOBAL_KEYWORDS.iter())
-                .copied()
-                .collect();
+            let all_values: Vec<&str> = if css {
+                css_values::values_for_property(prop_name)
+                    .iter()
+                    .chain(css_values::GLOBAL_KEYWORDS.iter())
+                    .copied()
+                    .collect()
+            } else {
+                Vec::new()
+            };
 
             // Note: if partial starts with `$`, the Variable context is detected
             // before PropertyValue (line ~101), so we never reach here with a `$` prefix.
