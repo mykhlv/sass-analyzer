@@ -23,7 +23,7 @@ expect-test = "1.5"
 countme = { version = "3.0", features = ["enable"] }
 dhat = "0.3"
 divan = "0.1"
-mimalloc = "0.1"
+mimalloc = "3.7"
 unicode-normalization = "0.1"
 ungrammar = "1.16"
 quote = "1"
